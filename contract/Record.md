@@ -1,182 +1,330 @@
 # The record
 
-Every verb prints a record: typed lines that say what the steward did, in an order and a form any runner can read without knowing the project. A terminal, a continuous integration service and a merge queue all read the same lines. The record never decides the verdict. The exit code does (Verbs.md), and a record that disagrees with its exit is read as the exit says, with the disagreement named.
+Every verb prints a record: typed lines that say what the steward did, in an order and a form any runner can read without knowing the project. A terminal, a continuous integration service and a merge queue all read the same lines.
+
+The exit code is the verdict (Verbs.md, Exit codes), and the record can only make it worse: a record that says a step failed, or never finished, turns a 0 into `Failed`, and nothing in a record turns a failing exit into a pass.
 
 This file is the format, version 1. The conformance suite (`conformance/`) pins every rule here with a fixture, and a rule with no fixture is not yet part of the contract.
 
 ## Objects
 
-The record is a sequence of JSON objects, one per line when written plainly. Every object has a `type`, from the closed set below. A reader refuses a record holding a `type` it doesn't know, whole, naming the type, since a reader that skipped one could miss a failure.
+The record is a sequence of JSON objects. Every object has a `type` from the closed set below, and holds exactly the fields its type lists: a field it lacks that isn't optional, a field its type doesn't list, a value of the wrong JSON type, or a value outside its closed set is refused, naming the object and the field. A reader that skipped what it didn't know could miss a failure.
 
-Field names are camelCase. A value chosen from a closed set is PascalCase. Times are seconds as JSON numbers. Sizes are bytes as JSON integers. A field marked `?` may be absent; absent never means zero, passed or unchanged.
+Field names are camelCase. A value chosen from a closed set is PascalCase. In the field lists:
 
-### Begin, first and once
+- `text` is a JSON string, bounded (Bounds).
+- `seconds` is a JSON number, zero or more, that a 64-bit float holds finite (`1e400` isn't one).
+- `count` is a JSON number written with no fraction, no exponent and no minus sign, at most 9,007,199,254,740,991: `3`, never `3.0`, `3e0` or `-0`. `version` is written the same way. `load` is held as `seconds` is.
+- `commit` is 40 lowercase hex digits, and `sha256` 64.
+- `relative path` is text naming a file under the project's root: it doesn't start with `/` or a drive letter (`C:`), holds no `\`, and every segment between its `/`s is neither empty, `.` nor `..`.
+- `file name` is text with no `/` or `\`, and isn't `.` or `..`.
+- `step`, in any object but a step's own, names a step started or ended earlier in the record.
+- The keys of an object-valued field (`toolchains`, an event's `fields`) are text, bounded as text.
+- `?` marks a field that may be absent. Absent never means zero, passed or unchanged.
+
+### Begin
+
+The first object, and only there.
+
+| field | value |
+|---|---|
+| `format` | `StewardRecord` |
+| `version` | `1` |
+| `verb` | `Verify`, `Measure`, `Release`, `Generate` or `Explain` |
+| `project` | text: the project's own name for itself |
+| `commit?` | commit: what the steward judged, read from the checkout |
 
 ```json
-{"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"<name>","commit":"<40 hex>"}
+{"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"example","commit":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
-- `verb`: `Verify`, `Measure`, `Release`, `Generate` or `Explain`.
-- `project`: the project's own name for itself, the one its steward declares.
-- `commit`: the commit the steward judged, read from the checkout. Absent when the checkout has none.
-
-A record whose first object isn't `Begin` is refused. A `version` a reader doesn't know is refused, naming it.
-
 ### Machine
+
+At most one, before the first `StepStarted` or `StepEnded`. Every field is what the steward read from the machine, never what it was told, and a fact it couldn't read is absent, never guessed.
+
+| field | value |
+|---|---|
+| `model?` | text |
+| `chip?` | text |
+| `cores?` | count |
+| `memoryBytes?` | count |
+| `os?` | text |
+| `osVersion?` | text |
+| `load?` | JSON number, zero or more: the one-minute load average when the verb began |
+| `toolchains?` | object of text to text: each toolchain's name and the version it reported |
 
 ```json
 {"type":"Machine","model":"Mac16,9","chip":"Apple M4 Max","cores":16,"memoryBytes":68719476736,"os":"macOS","osVersion":"27.2","load":2.4,"toolchains":{"go":"1.27.4"}}
 ```
 
-At most one, before the first step. Every field is what the steward read from the machine, never what it was told. A fact it couldn't read is absent, never guessed.
+### StepStarted
 
-### StepStarted and StepEnded
+| field | value |
+|---|---|
+| `name` | text: the project's own word for the step, unique within the record |
+| `phase` | `Prepare`, `Preflight`, `Build`, `Check`, `Test`, `Measure`, `Package`, `Publish` or `Deploy` |
+
+Steps line up across projects by phase, never by name. Steps don't nest: a `StepStarted` while another step is open is refused.
+
+### StepEnded
+
+| field | value |
+|---|---|
+| `name` | text |
+| `phase` | as StepStarted's |
+| `outcome` | `Passed`, `Failed`, `Skipped` or `Replayed` |
+| `seconds` | seconds |
+| `parts?` | array of `{name: text, seconds: seconds, beside?: true}`: the step's own pieces, `beside` when a part ran beside the one before it rather than after |
+
+- `Passed` and `Failed` close the open step of the same name and phase. Anything else is refused.
+- `Skipped` (the step didn't run) and `Replayed` (its verdict was read from a kept verdict whose inputs all match, not run again) close the open step of the same name and phase when there is one, and otherwise stand alone, with no `StepStarted`. Their `seconds` are what deciding took.
+- `Replayed` counts as passed. `Skipped` is never counted as passed: a reader showing what was judged shows a skipped step as not judged. It doesn't change the outcome by itself, since a release's `--dry-run` skips `Publish` and passes.
+- A step name starts at most once and ends at most once.
 
 ```json
-{"type":"StepStarted","name":"Build","phase":"Build"}
-{"type":"StepEnded","name":"Build","phase":"Build","seconds":41.2,"outcome":"Passed"}
-{"type":"StepEnded","name":"Tests","phase":"Test","seconds":778.3,"outcome":"Passed","parts":[{"name":"plain","seconds":512.0},{"name":"race","seconds":266.3,"beside":true}]}
+{"type":"StepStarted","name":"Tests","phase":"Test"}
+{"type":"StepEnded","name":"Tests","phase":"Test","outcome":"Passed","seconds":778.3,"parts":[{"name":"plain","seconds":512.0},{"name":"race","seconds":266.3,"beside":true}]}
 ```
-
-- `name`: free text, the project's own word for the step. Names are unique within a record.
-- `phase`: from the closed set: `Prepare`, `Preflight`, `Build`, `Check`, `Test`, `Measure`, `Package`, `Publish`, `Deploy`. An unknown phase is refused. Steps line up across projects by phase, never by name.
-- `outcome`: `Passed`, `Failed`, `Skipped` or `Replayed`. `Replayed` means the step's verdict was read from a kept verdict whose inputs match, not run again; it counts as passed. `Skipped` means it didn't run, and is never read as passed (Verbs.md, fail closed).
-- `parts?`: the step's own pieces, each with `name`, `seconds` and `beside?` (true when it ran beside the previous part rather than after it).
-
-Every `StepStarted` is closed by a `StepEnded` of the same name before `End`. Steps don't nest. A record with a started step that never ended is read as that step `Failed`, said why.
 
 ### UnitEnded
 
-```json
-{"type":"UnitEnded","step":"Tests","name":"front_door","outcome":"Passed","seconds":96.4,"shard":{"index":2,"of":3},"why":"its imports changed","slowest":{"name":"TestEveryDirectory","seconds":41.0}}
-```
+One unit of a step's work finished: a package's tests, a target's build, a generated file.
 
-One unit of a step's work finished: a package's tests, a target's build, a generated file. `step` names its step. `outcome` is from StepEnded's set. `why?` says in words why it ran rather than replayed. `shard?` and `slowest?` as shown.
+| field | value |
+|---|---|
+| `step` | text: a step this record started or ended |
+| `name` | text |
+| `outcome` | as StepEnded's |
+| `seconds` | seconds |
+| `why?` | text: why it ran rather than replayed, in words |
+| `shard?` | `{index: count, of: count}`, `of` at least 1, and `index` from 1 to `of` |
+| `slowest?` | `{name: text, seconds: seconds}`: its slowest piece |
 
 ### Count
 
-```json
-{"type":"Count","step":"Tests","name":"packages replayed","value":441}
-```
-
-A named whole number. `step?` names the step it belongs to.
+| field | value |
+|---|---|
+| `name` | text |
+| `value` | count |
+| `step?` | text: a step of this record |
 
 ### Metric
 
-```json
-{"type":"Metric","name":"cold root","value":1.84,"unit":"s","better":"Lower","measured":"Measured"}
-```
-
-- `better`: `Lower` or `Higher`.
-- `measured`: `Measured` (taken this run), `Unchanged` (not taken, because nothing it depends on changed against the baseline) or `NotQuiet` (not taken, because the machine wasn't quiet enough to trust a number). A metric is compared across runs by `name` alone.
+| field | value |
+|---|---|
+| `name` | text: what a metric is compared by, across runs |
+| `value?` | JSON number, finite; present exactly when `measured` is `Measured` |
+| `unit` | text |
+| `better` | `Lower` or `Higher` |
+| `measured` | `Measured` (taken this run), `Unchanged` (not taken, since nothing it depends on changed against the baseline) or `NotQuiet` (not taken, since the machine wasn't quiet enough to trust a number) |
 
 ### Finding
 
-```json
-{"type":"Finding","step":"Verify","file":"source/Reader.ts","line":12,"column":4,"rule":"no-non-null-assertion","message":"..."}
-```
+Something a check reported about the project's own files.
 
-Something a check reported about the project's own files. `file` is relative to the project's root, never a path on the machine. `line?` and `column?` count from 1.
+| field | value |
+|---|---|
+| `step` | text: a step of this record |
+| `file` | relative path |
+| `line?` | count, from 1 |
+| `column?` | count, from 1 |
+| `rule` | text |
+| `message` | text |
 
 ### Failure
 
-```json
-{"type":"Failure","step":"Tests","where":"front_door","test":"TestEveryDirectory","file":"front_door/every_test.go","line":88,"message":"...","lines":["..."],"rerun":"go test ./front_door -run '^TestEveryDirectory$'"}
-```
+Why a step failed, in the steward's words or the tool's.
 
-Why a step failed, in the steward's own words or the tool's. `lines?` holds the tool's own last lines about it, at most 30. `rerun?` is the command a person runs from the project's root to see the same failure alone. Every `StepEnded` with outcome `Failed` is preceded by at least one `Failure` naming its step; a failed step with none is read as failed with "no failure was said".
+| field | value |
+|---|---|
+| `step` | text: a step of this record |
+| `where?` | text: the unit it failed in |
+| `test?` | text |
+| `file?` | relative path |
+| `line?` | count, from 1 |
+| `message` | text |
+| `lines?` | array of text: the tool's own last lines about it |
+| `rerun?` | text: the command a person runs from the project's root to see this failure alone |
 
 ### Artifact
 
-```json
-{"type":"Artifact","step":"Package","name":"example-darwin-arm64.tar.gz","bytes":18874368,"sha256":"<64 hex>"}
-```
+Something the verb produced to keep or publish.
 
-Something the verb produced to keep or publish. `name` is a file name, never a path. A `Publish` step's artifact adds `where`, the public address it was published to.
+| field | value |
+|---|---|
+| `step` | text: a step of this record |
+| `name` | file name |
+| `bytes` | count |
+| `sha256` | sha256 |
+| `where?` | text: the public address it was published to, when it was |
 
 ### Baseline
 
-```json
-{"type":"Baseline","value":{"schema":3,"checks":{}}}
-```
+At most one. Any JSON the project wants handed back on its next run (Verbs.md, Inputs). A reader keeps it and never reads inside it.
 
-Any JSON the project wants handed back on its next run (Verbs.md, Inputs). The reader keeps it and never reads inside it. At most one.
+| field | value |
+|---|---|
+| `value` | any JSON, the object's JSON text, as the reader received it, at most 65,536 bytes, since it comes back in an environment variable (Linux holds one to 128 KiB) |
 
 ### Event
 
-```json
-{"type":"Event","name":"BlockBuilt","fields":{"block":"stage3","units":120,"replayed":118}}
-```
+An event of the project's own.
 
-An event of the project's own, declared by `steward explain` (Verbs.md) with its fields and their types (`String`, `Number`, `Boolean`). `name` is PascalCase. An event the steward didn't declare, or a field outside its declaration, is refused at read, naming it. At most 16 fields an event and 32 declared events a project. A String field holds at most 400 characters.
+| field | value |
+|---|---|
+| `name` | text, PascalCase: `[A-Z][A-Za-z0-9]{0,63}` |
+| `fields` | object of at most 16 fields, each named `[a-z][A-Za-z0-9]{0,63}` and holding a String (at most 400 characters), a Number a 64-bit float holds finite, or a Boolean |
+
+A reader handed a declaration of the project's events refuses an event the declaration doesn't name, a field it doesn't list, a field it lists that the event lacks, and a value of another type than it says. A runner takes that declaration from a source it trusts, such as its own description of the job read from the base branch, never from the `Declaration` the candidate's own steward prints, since code under judgment doesn't get to describe itself to its judge.
 
 ### Declaration
 
-```json
-{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Preflight","phase":"Preflight"},{"name":"Build","phase":"Build"}]}},"toolchains":{"go":"1.27.4"},"inputs":["STEWARD_EVENT","STEWARD_CACHE"],"metrics":[{"name":"cold root","unit":"s","better":"Lower"}],"events":{"BlockBuilt":{"block":"String","units":"Number"}}}
-```
+What the project checks and needs, for people and for `explain`. The second object of an `Explain` record, right after `Begin`, and in no other record.
 
-What the project checks and needs, printed by `explain` alone (Verbs.md): each verb it holds with its steps in order, the toolchains and versions it needs, the inputs it reads (Verbs.md, Inputs, and its own), the metrics it measures, and the events it declares with their fields' types. A verb it doesn't hold is absent. Exactly one, in an explain record, and none in any other.
+| field | value |
+|---|---|
+| `verbs` | object whose keys are from `Verify`, `Measure`, `Release` and `Generate` (another is `ValueNotInSet` at `verbs.<key>`), each to `{steps: [{name: text, phase}]}`, its steps in order. A verb the project doesn't hold is absent. |
+| `toolchains` | object of text to text: each toolchain it needs and the version |
+| `inputs` | array of text: each variable it reads, the `STEWARD_*` ones (Verbs.md, Inputs) and its own |
+| `metrics` | array of `{name: text, unit: text, better}` |
+| `events` | object from an event's name to an object of at most 16 fields, each `String`, `Number` or `Boolean`, the names held to Event's grammar. At most 32 events. |
 
 ### Landing
 
-```json
-{"type":"Landing","tree":"<40 hex>","message":"..."}
-```
+On a `Verify` run of a `Land` event whose every step passed, the tree the runner lands in place of the candidate and its message, when the project changes what lands (a stamped file, a regenerated index). At most one, after the last step, with nothing after it but `End`.
 
-On a verify run asked to land a change, the tree the runner lands in place of the candidate and its commit message, when the project changes what lands (a stamped file, a regenerated index). At most one, and only after every step passed.
+| field | value |
+|---|---|
+| `tree` | 40 lowercase hex digits |
+| `message` | text, bounded as a message |
 
-### End, last and once
+The tree is chosen by the candidate's own code, so a runner holds it to what it trusts: it computes the tree's difference from the candidate itself, and lands it only when that difference touches nothing but paths it declares as stamped or generated, read from a source the candidate can't change. Any other difference refuses the landing, and the change doesn't land.
 
-```json
-{"type":"End","outcome":"Passed","seconds":1171.2}
-```
+### End
 
-`outcome` is `Passed`, `Failed`, `Refused`, `NotNow` or `TimedOut`, matching the exit code (Verbs.md, Exit codes). A record with no `End` was cut off, and is read as failed.
+The last object, and only there.
+
+| field | value |
+|---|---|
+| `outcome` | `Passed`, `Failed`, `Refused`, `NotNow` or `TimedOut`, as the exit code names it (Verbs.md, Exit codes) |
+| `seconds` | seconds: the verb's whole time |
 
 ## Bounds
 
-A writer keeps every field within its bound, shortening a longer text and saying in it that it was cut and from how long. A reader refuses a record with a field past its bound, naming the field, since a reader that trusted a size it didn't check is the one that gets surprised.
+A writer keeps every field within its bound, shortening a longer text and saying in it that it was cut and from how long. A reader refuses a field past its bound, naming it, since a reader that trusted a size it didn't check is the one that gets surprised.
 
 | field | at most |
 |---|---|
-| a name, `step`, `where`, `test`, `file`, `rule`, `rerun` | 400 characters |
 | `message` | 4,000 characters |
 | `why` | 200 characters |
-| `lines` | 30 lines of 400 characters each |
-| an `Event`'s String field | 400 characters |
+| each of `lines` | 400 characters, and 30 lines |
+| an Event's String field | 400 characters |
+| every other text | 400 characters |
 | `Failure` objects in a record | 400 |
+| `Finding` objects in a record | 10,000 |
+| `UnitEnded` objects in a record | 100,000 |
+| a `Baseline` object's JSON text | 65,536 bytes |
+| pieces of one object, on a log | 64 |
 
-The record as a whole has no bound. A runner that keeps only so much of a log says, when it lost the record's end, that the record was lost, never what it holds.
+Characters are Unicode code points. The record as a whole has no bound.
 
-## Text fields
+## Text
 
-A text field (a `message`, a `why`, a name) is text, never markup: a reader escapes it for wherever it renders. It holds no path on the machine (`/Users/`, `/home/`, `/private/`, `/var/`, a drive letter), no address and no credential; the steward writes relative paths and the reader checks again before anything goes public, leaving a field out and saying why rather than showing it.
+A text field is text, never markup: a reader escapes it for wherever it renders. A steward writes paths relative to the project's root and puts no path on its machine (`/Users/`, `/home/`, `/private/`, `/var/`, `/opt/`, `/srv/`, `/run/`, `/tmp/`, a drive letter), no address and no credential in any text. That is the writer's floor. A reader that renders a record in public runs its own checks, as wide as its own house needs, and leaves a field that fails out, saying why, rather than show it.
 
 ## On a log: frames
 
 On a runner's log, the record travels framed, so that a line cut short, a line from another process, or a record cut off at the end is found rather than misread.
 
-Each object is printed as one or more frames, in order:
+Each object, as its JSON text in UTF-8 with no newline, is cut into pieces and printed as one frame line per piece, in order:
 
 ```
 steward-record: <object> <piece>/<pieces> <base64 of the piece>
 ```
 
-- `<object>` counts the record's objects from 1.
-- The object's JSON text, as UTF-8 bytes with no newline, is cut into `<pieces>` pieces, and `<piece>` counts them from 1. Each frame line, prefix included, is at most 16,384 bytes, under every runner's line cut found so far (32 KiB on one, 48 KiB on another).
-- A reader may read each object as soon as its last piece arrives, so a runner can act on a `Failure` while the steward is still running.
+- `<object>` counts the record's objects from 1, `<piece>` counts the object's pieces from 1, and `<pieces>` is how many it has, the same in every frame of the object. Each is decimal, 1 or more, with no leading zero, and `<piece>` is at most `<pieces>`.
+- The base64 is standard, with padding, never empty, and decodes strictly: padding bits are zero. Nothing follows it on the line.
+- A line ends at `\n`. A `\r` before it is part of the line, so a frame ending `\r` doesn't parse.
+- Each frame line, from `steward-record:` to the end of its base64, is at most 16,384 bytes, under every runner's line cut found so far (32 KiB on one, 48 KiB on another).
+- At most 64 pieces an object, so a reader never holds one object without end.
+- A reader may read an object as soon as its last piece arrives, so a runner can tell people about a `Failure` while the steward is still running.
 
 The record closes with one line:
 
 ```
-steward-record-end: <objects> <sha256 of the whole record>
+steward-record-end: <objects> <sha256>
 ```
 
-where the whole record is every object's JSON text joined by `\n`, with a final `\n`. A reader keeps a record only when every object is whole, the count agrees and the sha256 agrees. Otherwise the record is none, and the reader says why in one sentence: a missing piece, a piece out of order, a second end, a count or a hash that disagrees, or no end at all.
+where the sha256, in lowercase hex, is of the whole record: every object's JSON text, each followed by `\n`, in order. A reader keeps a record only when every object arrived whole and in order, the count agrees and the sha256 agrees. Otherwise there is no record, and the reader says why (Reading).
 
-Lines between frames that aren't frames are the steward's ordinary output, for people, and a reader passes over them.
+Any other line is the steward's ordinary output, for people, and a reader passes over it. A frame is found only at the start of a line.
+
+**What an object read early may do.** Until the end line arrives and the whole record checks, nothing it holds is proven. So an object read early drives only what can be taken back: a notice to people, such as a comment edited in place. It never drives a landing, a publish, a verdict, a kept record or a page. When the record then reads as none, the reader revises every notice it drove to say the record didn't read, and why.
+
+**A forged frame fails closed.** Anything that writes to the steward's standard output can print a line that looks like a frame: a test, a tool. A frame out of the expected order, a second `Begin`, an object number repeated or a second end line makes the record none (Reading), never a record that skipped the stray line. On a run that would land a change, a record that reads as none is a refusal.
 
 ## In a file
 
-Written to a file (`--record <path>`, Verbs.md), the record is the plain JSON lines, one object per line, each ending `\n`, with no frames and no end line. A file has no line cut, and its last object is `End`.
+Written to a file (`--record <path>`, Verbs.md), the record is its objects' JSON text, each followed by `\n`, with no frames and no end line. A reader reads it line by line, one object a line. A blank line is `NotJson`, and a last line without its `\n` is read as if it had one.
+
+## Reading
+
+A reader answers in one of two ways, so that every implementation can be held to the same answer.
+
+### Refused
+
+There is no record, and the outcome is `Failed`. The answer names one reason from the table below, where it found it, and `early`: how many objects it read before the refusal, which a runner may already have told people about.
+
+- A reason about frames names the log's line, counting from 1, except `EndLineMissing`, which names none.
+- A reason about an object names the object's number, counting from 1, and, when the reason is about one field, that field as a path of keys and array indices joined by dots (`parts.0.seconds`). Shape reasons other than `NotJson` always name their field, and `TypeUnknown` names `type`, whether `type` is absent, not a string or not in the set. Of the place reasons, `StepNotStarted` and `StepRepeated` name `name`, `StepUnknown` names `step`, and `EventUndeclared` names `name` or the field under `fields`. `FirstNotBegin`, `ObjectMisplaced`, `StepOverlaps`, and a `FieldPastBound` for too many objects of a type, name none.
+- A record with no objects at all, an empty file or a log whose end line counts 0, is refused `FirstNotBegin`, naming no object.
+
+A reader stops at the first reason it meets, reading in order:
+
+1. **Each line of a log,** in order: its length (`LineTooLong`), its grammar (`FrameMalformed`, which takes in a `<pieces>` that differs from the object's first frame), its order (`PieceMissing`, `PieceOutOfOrder`, `EndLineRepeated`), then, on an object's first frame, its pieces (`ObjectTooLarge`). Once the end line has arrived, any later frame or end line is `EndLineRepeated`. The end line's count, then its sha256, are checked when it arrives. An object is checked as soon as its last piece arrives, before any later line.
+2. **Each object's shape:** `NotJson` (which takes in a duplicate key, invalid UTF-8 and a lone surrogate), then `TypeUnknown`, then each field the type lists, in the order its table lists them, checked for `FieldMissing`, `FieldWrongType`, `ValueNotInSet` and `FieldPastBound` in that order. A field whose presence depends on another (`Metric.value` on `measured`) is checked right after the field it depends on. A field's own type and count bound are checked before the values it holds, and those values are checked the same way, in the order the field holds them, so the first that fails is named. Then every field the type doesn't list, in the order the object's text holds them, is `FieldUnknown`. `Begin`'s `format` and then `version` are checked before its other fields: absent is `FieldMissing`, the wrong JSON type `FieldWrongType`, and a value of the right type that isn't known `VersionUnknown`.
+3. **Each object's place,** in the order of the table below.
+
+| reason | when |
+|---|---|
+| `LineTooLong` | a frame line past 16,384 bytes |
+| `FrameMalformed` | a line starting `steward-record:` or `steward-record-end:` that doesn't parse as its grammar, or whose base64 doesn't decode strictly |
+| `PieceMissing` | a frame for another object, or the end line, came before an object's last piece |
+| `PieceOutOfOrder` | a frame for an object or piece other than the next one expected |
+| `EndLineRepeated` | a second end line, or a frame after the end line |
+| `ObjectTooLarge` | an object's first frame says more than 64 pieces |
+| `EndLineMissing` | the log ended with no end line |
+| `CountDisagrees` | the end line's count isn't the number of objects read |
+| `HashDisagrees` | the end line's sha256 isn't the whole record's |
+| `NotJson` | an object's text isn't one JSON object |
+| `TypeUnknown` | a `type` outside the closed set |
+| `VersionUnknown` | `Begin.format` isn't `StewardRecord`, or `Begin.version` isn't a version the reader knows |
+| `FieldMissing` | a field the type requires is absent, or one it requires on a condition that holds (a `Metric`'s `value` when `Measured`) |
+| `FieldWrongType` | a value of another JSON type than its field takes, a `count` written with a fraction or an exponent among them |
+| `ValueNotInSet` | a value outside its field's closed set or grammar |
+| `FieldPastBound` | a value past its bound, or a type's objects past their count |
+| `FieldUnknown` | a field the type doesn't list, or one it lists on a condition that doesn't hold |
+| `FirstNotBegin` | the first object isn't `Begin`, `Begin` appears again, or the record has no objects |
+| `ObjectMisplaced` | an object where its type may not be: a second `Machine`, `Baseline` or `Landing`; `Machine` after a step; an `Explain` record whose second object isn't `Declaration`, or a `Declaration` anywhere else; a `Landing` in a record whose verb isn't `Verify`, or with a step open, or after a step that ended `Failed` or `Skipped`; anything after a `Landing` but `End`; anything after `End` |
+| `StepOverlaps` | a `StepStarted` while another step is open |
+| `StepNotStarted` | a `Passed` or `Failed` `StepEnded` with no open step of its name and phase |
+| `StepRepeated` | a step name started twice, or ended twice, or a `Skipped` or `Replayed` end for a name started before and not open under the same phase |
+| `StepUnknown` | a `step` field naming no step started or ended before it |
+| `EventUndeclared` | an Event the declaration the reader was handed doesn't allow: a name it doesn't declare, a field it doesn't list, a field it lists that the event lacks, a value of another type |
+
+### Read
+
+The answer holds the objects in order, the outcome, and the notes that changed or explain it.
+
+The outcome starts as the exit code's (Verbs.md, Exit codes), or `Failed` for an exit outside that table. Handed no exit code, as when a person hands a file to `explain`, it starts as `End.outcome`, or `Failed` when there's no `End`.
+
+Then each row of this table is applied in order. A note about a step names the step, one note a step, in the order the steps first appeared. A row whose outcome is `Failed` changes a `Passed` to `Failed` and leaves `Failed`, `Refused`, `NotNow` and `TimedOut` as they are, so a note only ever makes the outcome worse.
+
+| note | when | outcome |
+|---|---|---|
+| `EndMissing` | the record has no `End` (in a file, or when the steward died before writing it) | `Failed` |
+| `StepNeverEnded` | a step started and never ended | `Failed` |
+| `FailureNotSaid` | a step ended `Failed` and no `Failure` anywhere in the record names it | unchanged |
+| `ExitUnknown` | an exit code outside Verbs.md's table | `Failed` |
+| `RecordSaysFailed` | the outcome so far is `Passed`, and a step ended `Failed` or the record's `End` says another outcome than `Passed` | `Failed` |
+| `EndDisagreesWithExit` | the exit is in Verbs.md's table, the record has an `End`, and its outcome isn't the exit's | unchanged |

@@ -36,6 +36,8 @@ A runner hands a steward what it knows through these variables, and through noth
 | `STEWARD_BASELINE` | base64 of the JSON the last `Baseline` object held (Record.md), from the run that last landed on the base. Empty means there's none, and a steward says so rather than comparing with nothing. |
 | `STEWARD_CACHE` | a directory the steward may keep across runs on this machine. Absent means nothing is kept, and the run is as correct, only slower. |
 
+**A candidate never writes what a later run reads.** On `Land` and `Ask` the steward is built from the code it judges, so it is untrusted there. On those runs `STEWARD_CACHE` may be a copy that dies with the run, and a steward expects nothing it writes to it to be there next time. Only `Fill` and `Push` runs, on code the base already holds, write the kept cache. A steward is as correct on an empty cache as on a warm one.
+
 A variable that is set but can't be read as its grammar says (an event outside the set, a commit that isn't 40 hex, a baseline that isn't base64 JSON, a directory that isn't one) is refused (exit 2), naming it. It is never read as unset. A project's own facts (a toolchain's root, a laid dependency set) come in variables the project names itself, declared the same way.
 
 ### Exit codes
@@ -93,7 +95,7 @@ Rebuild everything derived from the project's sources, then fail on drift. Write
 
 ### explain
 
-What does this project check, and what does it need? With no argument, prints the project's declaration: the verbs it holds, each verb's steps with their phases, the toolchains and versions it needs, the inputs it reads, the metrics it measures and the events it declares. Its record holds one `Declaration` object (Record.md) between `Begin` and `End`.
+What does this project check, and what does it need? With no argument, prints the project's declaration: the verbs it holds, each verb's steps with their phases, the toolchains and versions it needs, the inputs it reads, the metrics it measures and the events it declares. Its record holds one `Declaration` object (Record.md), right after `Begin`. The declaration is for people and for `explain`: a runner that checks a candidate's events takes their declaration from its own trusted description of the job, never from the candidate's steward.
 
 With a record as its argument (a file, or a log holding frames), it reads the record by this contract and says it in plain words: what ran, what failed and why, what was measured, and the command that reruns each failure locally where the record names one. It exits 0 when the record reads whole and 2 when it doesn't, saying why.
 
