@@ -182,6 +182,49 @@ func TestEachShardSaysItsOwnReplay(t *testing.T) {
 	}
 }
 
+// TestEachShardGetsTheWhyOfItsOwnRun writes the units of manyPackage's three shards, beside alpha's plain run, with
+// a report naming every package as rerun in every run: each shard's unit gets the Why of the run that printed its own
+// tests, never a sibling's.
+func TestEachShardGetsTheWhyOfItsOwnRun(t *testing.T) {
+	t.Parallel()
+	fake := shardFake(t, map[string]string{pinnedRun: "pinned.jsonl", secondRun: "second.jsonl", thirdRun: "third.jsonl"},
+		map[string]fakeAnswer{"": {stream: streamOf(t, "plain.jsonl", alphaPackage)}})
+	result := runPlanWith(t, Plan{
+		Module:    fixtureModule,
+		Packages:  []string{alphaPackage, manyPackage},
+		Shards:    []ShardRow{manyRow},
+		Beside:    true,
+		CountOnce: true,
+	}, fake, planOptions{explain: everyRunExplained})
+	why := func(text string, importPath string) string {
+		return fmt.Sprintf("run %d of %s", result.runHolding(text), importPath)
+	}
+	expectEqual(t, "the units and their whys", result.whys(), []string{
+		alphaPackage + " Passed | " + why(`"Package":"`+alphaPackage+`"`, alphaPackage),
+		manyPackage + " shard 1 of 3 Passed | " + why(`"Test":"TestDelta"`, manyPackage),
+		manyPackage + " shard 2 of 3 Passed | " + why(`"Test":"TestAlpha"`, manyPackage),
+		manyPackage + " shard 3 of 3 Passed | " + why(`"Test":"TestBravo"`, manyPackage),
+	})
+}
+
+// TestAReplayedOrSkippedUnitGetsNoWhy writes the units of empty, which has no test files, and of manyPackage's shards,
+// the second of which ran and the others replayed, with a report naming every package as rerun in every run: only
+// the shard that ran gets a Why.
+func TestAReplayedOrSkippedUnitGetsNoWhy(t *testing.T) {
+	t.Parallel()
+	fake := shardFake(t, map[string]string{pinnedRun: "cached-1.jsonl", secondRun: "second.jsonl",
+		thirdRun: "cached-3.jsonl"}, map[string]fakeAnswer{"": {stream: streamOf(t, "plain.jsonl", emptyPackage)}})
+	result := runPlanWith(t, Plan{Packages: []string{emptyPackage, manyPackage}, Shards: []ShardRow{manyRow}}, fake,
+		planOptions{explain: everyRunExplained})
+	expectEqual(t, "the units and their whys", result.whys(), []string{
+		emptyPackage + " Skipped | -",
+		manyPackage + " shard 1 of 3 Replayed | -",
+		manyPackage + fmt.Sprintf(" shard 2 of 3 Passed | run %d of %s", result.runHolding(`"Test":"TestAlpha"`),
+			manyPackage),
+		manyPackage + " shard 3 of 3 Replayed | -",
+	})
+}
+
 // TestARedShardStopsItsSiblingsAndEveryOtherJob fails TestCharlie in manyPackage's second shard once its two siblings
 // and a race run beside them have started and said a line each: the red stops all three, none of which writes a
 // Failure, and the step fails on TestCharlie's alone. The second shard is Failed, the stopped ones and the race run

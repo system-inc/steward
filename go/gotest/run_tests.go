@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/system-inc/steward/go/record"
 	"github.com/system-inc/steward/go/steward"
@@ -18,14 +20,71 @@ import (
 // more, so a package whose every test failed can't fill the record's bound on Failures.
 const failedTestsShown = 20
 
-// TestsRan is what RunTests ran, beside how it ended.
+// TestsRan is what RunTests ran, beside how it ended, with its units held for WriteUnits to write.
 type TestsRan struct {
 	// Runs are each go test that started, in the plan's order, with what it printed on standard output, a race run's
 	// marked Race: what ExplainReruns reads to say why each package ran. A go test stopped part way holds what it
 	// printed until then.
 	Runs []TestRun
+	// Units are every unit the run read, in the order it read them, then every unit never judged, Skipped: held
+	// unwritten, so each is written once and whole, with its Why, by WriteUnits.
+	Units []TestUnit
 	// Red is why the run stopped at its first red, empty when nothing went red.
 	Red string
+
+	// written is set by the first WriteUnits, shared by every copy of the TestsRan, so a unit is never written twice.
+	written *atomic.Bool
+}
+
+// TestUnit is one unit RunTests read, held unwritten, with what a Rerun is matched to it by.
+type TestUnit struct {
+	// Unit is the unit as the record will say it, its Why unset.
+	Unit record.UnitEnded
+	// Run is the index in TestsRan.Runs of the go test that reported it, or that was handed it when it was never
+	// judged; -1 for one handed to a go test that never started. A go test is one run, since it names one work
+	// directory.
+	Run int
+	// Package is the import path of the package that produced it: a shard's is its package's.
+	Package string
+}
+
+// ErrUnitsWritten is answered by a WriteUnits after the first, which writes nothing, since a unit is written once.
+var ErrUnitsWritten = errors.New("gotest: the run's units are written already, and a unit is written once")
+
+// WriteUnits writes each of the run's units to the record once, in the order RunTests read them. A unit that ran,
+// Passed or Failed, carries as its Why the Why of report's Rerun for its own run and package, when report holds one;
+// a Replayed or Skipped unit never does, since it didn't run. report is ExplainReruns' answer to the runs as
+// TestsRan.Runs gives them, in that order, so a Rerun's Run is a unit's; nil writes every unit with no Why. Every unit
+// is written though one isn't taken, and the first refusal is answered. A second call, of this TestsRan or a copy,
+// writes nothing and answers ErrUnitsWritten.
+func (ran TestsRan) WriteUnits(stepContext *steward.Context, report *RerunReport) error {
+	// A TestsRan RunTests didn't answer holds no units of a run, and nothing guards them, so it writes none.
+	if ran.written == nil || !ran.written.CompareAndSwap(false, true) {
+		return ErrUnitsWritten
+	}
+	type runPackage struct {
+		run         int
+		packageName string
+	}
+	whys := map[runPackage]string{}
+	if report != nil {
+		for _, rerun := range report.Reruns {
+			whys[runPackage{run: rerun.Run, packageName: rerun.Package}] = rerun.Why()
+		}
+	}
+	var unwritten error
+	for _, held := range ran.Units {
+		unit := held.Unit
+		if unit.Outcome == record.StepPassed || unit.Outcome == record.StepFailed {
+			if why, explained := whys[runPackage{run: held.Run, packageName: held.Package}]; explained {
+				unit.Why = new(why)
+			}
+		}
+		if writeError := stepContext.Unit(unit); writeError != nil && unwritten == nil {
+			unwritten = writeError
+		}
+	}
+	return unwritten
 }
 
 // stoppedAtRed is the cause a red hands the run's shared stop, so every go test it stops answers it.
@@ -37,10 +96,12 @@ func (red stoppedAtRed) Error() string {
 	return "stopped at the first red: " + red.reason
 }
 
-// RunTests runs a plan's go tests as one step's work, through stepContext.RunTool as `go test -json`, and records
-// each package's result as a Unit the moment its stream says it: Passed, Failed, Replayed for a result Go's test cache
+// RunTests runs a plan's go tests as one step's work, through stepContext.RunTool as `go test -json`, and reads each
+// package's result as a unit the moment its stream says it: Passed, Failed, Replayed for a result Go's test cache
 // replayed, Skipped for a package with no tests. A race run's units are named apart from the plain run's (the import
-// path, then `-race` and its run).
+// path, then `-race` and its run). It writes no unit: each is held in TestsRan.Units, so it can be written once and
+// whole with the why ExplainReruns reads after the run, by WriteUnits. As each package or shard reports, a line says
+// it on the step's standard output, for a person watching the run.
 //
 // It fails fast. Every go test of the run shares one stop, handed to each as its Tool.Stop, and the first package that
 // fails ends it with its reason, so every go test still running is stopped by the runner's signal to the process its
@@ -68,11 +129,11 @@ func (red stoppedAtRed) Error() string {
 func RunTests(stepContext *steward.Context, plan Plan) (TestsRan, error) {
 	passes, planError := testPasses(plan)
 	if planError != nil {
-		return TestsRan{}, planError
+		return TestsRan{Runs: []TestRun{}, Units: []TestUnit{}, written: &atomic.Bool{}}, planError
 	}
 	stop, stopAll := context.WithCancelCause(stepContext)
 	defer stopAll(nil)
-	runner := &testsRunner{stepContext: stepContext, plan: plan, stop: stop, stopAll: stopAll, recorded: map[string]bool{},
+	runner := &testsRunner{stepContext: stepContext, plan: plan, stop: stop, stopAll: stopAll, held: map[string]bool{},
 		streams: map[*testInvocation]*invocationStream{}}
 	for _, pass := range passes {
 		if runner.isStopped() {
@@ -98,16 +159,26 @@ func RunTests(stepContext *steward.Context, plan Plan) (TestsRan, error) {
 	for _, pass := range passes {
 		for _, job := range pass {
 			if job.sharded != nil {
-				runner.writeSkipped(job.sharded)
+				runner.holdSkipped(job.sharded)
 			}
-			for _, invocation := range job.invocations {
+			for index := range job.invocations {
+				invocation := &job.invocations[index]
 				for _, importPath := range invocation.packages {
-					runner.writeUnit(record.UnitEnded{Name: invocation.unitName(importPath), Outcome: record.StepSkipped})
+					runner.holdUnit(record.UnitEnded{Name: invocation.unitName(importPath), Outcome: record.StepSkipped},
+						importPath, invocation)
 				}
 			}
 		}
 	}
-	ran := TestsRan{Runs: runner.runs(passes), Red: runner.red}
+	runs, runIndexes := runner.runs(passes)
+	ran := TestsRan{Runs: runs, Units: []TestUnit{}, Red: runner.red, written: &atomic.Bool{}}
+	for _, held := range runner.units {
+		run, started := runIndexes[held.invocation]
+		if !started {
+			run = -1
+		}
+		ran.Units = append(ran.Units, TestUnit{Unit: held.unit, Run: run, Package: held.importPath})
+	}
 	switch {
 	case stepContext.Err() != nil:
 		return ran, stepContext.Err()
@@ -132,12 +203,21 @@ type testsRunner struct {
 	red string
 	// halted is an error that ended the run without a red: a go test that couldn't be started, or a refusal.
 	halted error
-	// recorded is every unit written, by its name and its shard, so each is written once.
-	recorded map[string]bool
+	// units are every unit read, in the order read, and held every one of them by its name and its shard, so each is
+	// held once.
+	units []heldUnit
+	held  map[string]bool
 	// streams is each go test's stream once it started, by its invocation.
 	streams map[*testInvocation]*invocationStream
 	// unwritten is the first object the record didn't take, answered when nothing else went wrong.
 	unwritten error
+}
+
+// heldUnit is a unit read and not yet written, with the package that produced it and the go test it was handed to.
+type heldUnit struct {
+	unit       record.UnitEnded
+	importPath string
+	invocation *testInvocation
 }
 
 // isStopped says whether the run has ended early: a red, a go test that couldn't start, or the step's deadline.
@@ -239,17 +319,34 @@ func (runner *testsRunner) stopAtRed(reason string) {
 	runner.stopAll(stoppedAtRed{reason: reason})
 }
 
-// writeUnit records a unit once, by its name and the shard it ran as. The mutex is held.
-func (runner *testsRunner) writeUnit(unit record.UnitEnded) {
-	key := unit.Name
-	if unit.Shard != nil {
-		key += fmt.Sprintf(" shard %d of %d", unit.Shard.Index, unit.Shard.Of)
+// holdUnit holds a unit read of importPath, by the go test invocation was, once, by its name and the shard it ran as,
+// answering whether it was the first. The mutex is held.
+func (runner *testsRunner) holdUnit(unit record.UnitEnded, importPath string, invocation *testInvocation) bool {
+	key := unit.Name + shardSaid(unit)
+	if runner.held[key] {
+		return false
 	}
-	if runner.recorded[key] {
+	runner.held[key] = true
+	runner.units = append(runner.units, heldUnit{unit: unit, importPath: importPath, invocation: invocation})
+	return true
+}
+
+// shardSaid is the shard a unit ran as, ` shard 2 of 3`, and empty for a unit of no shard.
+func shardSaid(unit record.UnitEnded) string {
+	if unit.Shard == nil {
+		return ""
+	}
+	return fmt.Sprintf(" shard %d of %d", unit.Shard.Index, unit.Shard.Of)
+}
+
+// sayReported holds a unit a stream reported and, the first time, says it on the step's standard output, for a
+// person watching the run: no grammar anyone reads. The mutex is held.
+func (stream *invocationStream) sayReported(unit record.UnitEnded, importPath string) {
+	if !stream.runner.holdUnit(unit, importPath, stream.invocation) {
 		return
 	}
-	runner.recorded[key] = true
-	runner.keepUnwritten(runner.stepContext.Unit(unit))
+	_, _ = fmt.Fprintf(stream.runner.stepContext.StandardOutput, "gotest: %s%s %s in %.2fs\n", unit.Name,
+		shardSaid(unit), unit.Outcome, unit.Seconds)
 }
 
 // writeFailure records a Failure. The mutex is held.
@@ -263,9 +360,10 @@ func (runner *testsRunner) keepUnwritten(failure error) {
 	}
 }
 
-// runs are the streams of the go tests that started, in the plan's order. The mutex is held.
-func (runner *testsRunner) runs(passes [][]testJob) []TestRun {
-	runs := []TestRun{}
+// runs are the streams of the go tests that started, in the plan's order, beside the index of each one's first run
+// among them, by its invocation. The mutex is held.
+func (runner *testsRunner) runs(passes [][]testJob) ([]TestRun, map[*testInvocation]int) {
+	runs, runIndexes := []TestRun{}, map[*testInvocation]int{}
 	for _, pass := range passes {
 		for _, job := range pass {
 			invocations := job.invocations
@@ -280,6 +378,7 @@ func (runner *testsRunner) runs(passes [][]testJob) []TestRun {
 				// SplitRuns names the run's work directory from its own `WORK=` line, and a stream of one go test is
 				// one run; it fails only on a line past its bound, which the stream already left out.
 				split, _ := SplitRuns(stream.kept.Bytes())
+				runIndexes[&invocations[index]] = len(runs)
 				for _, run := range split {
 					run.Race = invocations[index].race
 					runs = append(runs, run)
@@ -287,7 +386,7 @@ func (runner *testsRunner) runs(passes [][]testJob) []TestRun {
 			}
 		}
 	}
-	return runs
+	return runs, runIndexes
 }
 
 // command is a go test a person runs from the project's root, in the plan's directory, quoted for a shell.
@@ -398,7 +497,7 @@ func (stream *invocationStream) readLine(line []byte) {
 		if unit, isEnd := sharded.readEnd(event, stream.invocation.shard, report); isEnd {
 			stream.reported[event.Package] = true
 			delete(stream.reports, event.Package)
-			runner.writeUnit(unit)
+			stream.sayReported(unit, event.Package)
 			if event.Action == "fail" {
 				sharded.red = true
 				stream.writeRed(unit.Name, event, report)
@@ -429,7 +528,7 @@ func (stream *invocationStream) readLine(line []byte) {
 		default:
 			unit.Outcome = record.StepPassed
 		}
-		runner.writeUnit(unit)
+		stream.sayReported(unit, event.Package)
 		if event.Action == "fail" {
 			stream.writeRed(unit.Name, event, report)
 		}

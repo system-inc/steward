@@ -306,16 +306,22 @@ func (sharded *shardedPackage) shard(index int) *record.Shard {
 	return &record.Shard{Index: uint64(index), Of: uint64(len(sharded.dealt))}
 }
 
-// writeSkipped records every unit of the package no shard reported as Skipped, never judged: each shard's, or the
+// holdSkipped holds every unit of the package no shard reported as Skipped, never judged: each shard's, or the
 // package's one when it was never dealt, since its listing never ran or the plan was wrong. The mutex is held.
-func (runner *testsRunner) writeSkipped(sharded *shardedPackage) {
+func (runner *testsRunner) holdSkipped(sharded *shardedPackage) {
+	importPath := sharded.row.Package
 	if len(sharded.dealt) == 0 {
-		runner.writeUnit(record.UnitEnded{Name: sharded.unitName(), Outcome: record.StepSkipped})
+		// A package whose listing dealt nothing is handed to one go test, when the listing ran at all.
+		var invocation *testInvocation
+		if len(sharded.invocations) > 0 {
+			invocation = &sharded.invocations[0]
+		}
+		runner.holdUnit(record.UnitEnded{Name: sharded.unitName(), Outcome: record.StepSkipped}, importPath, invocation)
 		return
 	}
 	for index := range sharded.dealt {
-		runner.writeUnit(record.UnitEnded{Name: sharded.unitName(), Outcome: record.StepSkipped,
-			Shard: sharded.shard(index + 1)})
+		runner.holdUnit(record.UnitEnded{Name: sharded.unitName(), Outcome: record.StepSkipped,
+			Shard: sharded.shard(index + 1)}, importPath, &sharded.invocations[index])
 	}
 }
 

@@ -61,11 +61,13 @@ type RerunInputs struct {
 	Moved []string
 }
 
-// Rerun is why one package ran in one of the runs.
+// Rerun is why one package ran in one of the runs. Its run and package are what TestsRan.WriteUnits matches it to a
+// unit by.
 type Rerun struct {
-	// Run is the run's index in RerunInputs.Runs.
+	// Run is the run's index in RerunInputs.Runs, which is the run's index in TestsRan.Runs when the runs are handed as
+	// RunTests answered them.
 	Run int
-	// Package is the import path of the package that ran.
+	// Package is the import path of the package that ran, as a TestUnit names its Package.
 	Package string
 	// Cause is why it ran (CauseOfRerun).
 	Cause string
