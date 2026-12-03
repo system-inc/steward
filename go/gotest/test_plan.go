@@ -51,9 +51,19 @@ type Plan struct {
 	Packages []string
 	// Races are the packages whose tests run again under -race. Each token's package is an import path, as in Packages.
 	Races []RaceToken
+	// Shards are the packages whose tests run as several go tests side by side, each a shard of their top-level tests,
+	// for a package whose test binary is slow alone. A row runs for a package of Packages, and for a race token with no
+	// run whose package it names, under -race; a row whose package neither names is not run.
+	Shards []ShardRow
+	// Cores is how many cores the step's go tests may take, which a shard row asking for 0 shards is dealt one shard
+	// per two of. Zero is every core Go's runtime knows of.
+	Cores int
+	// Platform is the operating system the tests are built for, as GOOS names it, which a shard pin naming one holds
+	// on alone. Empty is the GOOS of Variables when it sets one, else the steward's own.
+	Platform string
 	// First are the packages expected to rerun, run in a first pass before the rest, so a change's own packages report
 	// in seconds and a red among them stops the run before the rest starts. A race token whose package is here runs in
-	// the first pass too. A package here that isn't in Packages or Races is not run.
+	// the first pass too, and so does a sharded package. A package here that isn't in Packages or Races is not run.
 	First []string
 	// Beside runs a pass's jobs side by side, each its own go test, so the pass takes about as long as its longest job.
 	// Unset, they run one after another, and a red stops every job after it before it starts.
@@ -72,32 +82,37 @@ type Plan struct {
 }
 
 // testInvocation is one go test a job starts: its arguments after the program's name, the import paths it is handed,
-// each of which reports or is judged unreported, and the race token it runs, when it runs under -race.
+// each of which reports or is judged unreported, and the race token it runs, when it runs under -race. A shard's
+// names its package's sharded job and its index, from 1, and its run is the shard's tests.
 type testInvocation struct {
 	arguments []string
 	packages  []string
 	race      bool
 	run       string
+	sharded   *shardedPackage
+	shard     int
 }
 
 // unitName is a package's unit as one invocation tested it: the import path for the plain run, and after it `-race`
-// and the run's pattern for a race run, so a package's race unit never takes its plain unit's name.
+// and the run's pattern for a race run, so a package's race unit never takes its plain unit's name. A shard's is its
+// package's one unit, whichever tests it ran.
 func (invocation testInvocation) unitName(importPath string) string {
 	switch {
 	case !invocation.race:
 		return importPath
-	case invocation.run == "":
+	case invocation.run == "" || invocation.shard > 0:
 		return importPath + " -race"
 	}
 	return importPath + " -race -run " + invocation.run
 }
 
 // testJob is go tests run one after another, as one job of a pass: the plain run, the whole-package race run, or the
-// race runs each selecting their tests. A job is the unit that runs beside the others, so a package split across
-// several runs of its own is one more kind of job.
+// race runs each selecting their tests; or a sharded package, whose go tests are dealt once its listing is read and
+// run side by side.
 type testJob struct {
 	name        string
 	invocations []testInvocation
+	sharded     *shardedPackage
 }
 
 // testPasses lays the plan out as its passes, each a list of jobs: the first pass, of the packages and race tokens
@@ -110,6 +125,9 @@ func testPasses(plan Plan) ([][]testJob, error) {
 		if token.Package == "" {
 			return nil, fmt.Errorf("gotest: the race token %q names no package", token.String())
 		}
+	}
+	if rowsError := checkShardRows(plan.Shards); rowsError != nil {
+		return nil, rowsError
 	}
 	first := func(importPath string) bool { return slices.Contains(plan.First, importPath) }
 	firstPackages, restPackages := []string{}, []string{}
@@ -144,27 +162,43 @@ func testPasses(plan Plan) ([][]testJob, error) {
 	return passes, nil
 }
 
-// passJobs are one pass's jobs: its packages in one go test, its whole-package race tokens in another under -race,
-// and its race tokens with a run each in a go test of its own, one after another in one job. Each job's name opens
-// with prefix, so a stop names the pass it was in.
+// passJobs are one pass's jobs: its packages in one go test, each of its sharded packages in a job of its own, its
+// whole-package race tokens in another go test under -race, each sharded one in a job of its own, and its race tokens
+// with a run each in a go test of its own, one after another in one job. Each job's name opens with prefix, so a stop
+// names the pass it was in.
 func passJobs(plan Plan, prefix string, packages []string, races []RaceToken) []testJob {
-	flags := []string{"test", "-json"}
-	if plan.Timeout > 0 {
-		flags = append(flags, "-timeout", plan.Timeout.String())
+	flags := slices.Concat([]string{"test", "-json"}, planFlags(plan))
+	row := func(importPath string) *ShardRow {
+		index := slices.IndexFunc(plan.Shards, func(row ShardRow) bool { return row.Package == importPath })
+		if index < 0 {
+			return nil
+		}
+		return &plan.Shards[index]
 	}
-	if plan.CountOnce {
-		flags = append(flags, "-count=1")
-	}
-	flags = append(flags, plan.Flags...)
 	jobs := []testJob{}
-	if len(packages) > 0 {
+	plain, sharded := []string{}, []testJob{}
+	for _, importPath := range packages {
+		if shardRow := row(importPath); shardRow != nil {
+			sharded = append(sharded, testJob{name: prefix + "sharded " + importPath,
+				sharded: &shardedPackage{row: *shardRow}})
+			continue
+		}
+		plain = append(plain, importPath)
+	}
+	if len(plain) > 0 {
 		jobs = append(jobs, testJob{name: prefix + "tests", invocations: []testInvocation{{
-			arguments: slices.Concat(flags, packages),
-			packages:  slices.Clone(packages),
+			arguments: slices.Concat(flags, plain),
+			packages:  plain,
 		}}})
 	}
-	whole, selected := []string{}, []testInvocation{}
+	jobs = append(jobs, sharded...)
+	whole, selected, raceSharded := []string{}, []testInvocation{}, []testJob{}
 	for _, token := range races {
+		if shardRow := row(token.Package); shardRow != nil && token.Run == "" {
+			raceSharded = append(raceSharded, testJob{name: prefix + "race sharded " + token.Package,
+				sharded: &shardedPackage{row: *shardRow, race: true}})
+			continue
+		}
 		if token.Run == "" {
 			whole = append(whole, token.Package)
 			continue
@@ -183,6 +217,7 @@ func passJobs(plan Plan, prefix string, packages []string, races []RaceToken) []
 			race:      true,
 		}}})
 	}
+	jobs = append(jobs, raceSharded...)
 	if len(selected) > 0 {
 		jobs = append(jobs, testJob{name: prefix + "race runs", invocations: selected})
 	}

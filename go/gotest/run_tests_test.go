@@ -75,6 +75,8 @@ type fakeAnswer struct {
 	await    <-chan struct{}
 	// waits blocks the go test once it has written, until it is stopped, as a slow sibling would run on.
 	waits bool
+	// finished, when set, is closed as the go test ends.
+	finished chan struct{}
 }
 
 // fakeTestGo is a ToolRunner that starts nothing: go is found under /fake/bin, and each go test does what answer says of
@@ -83,6 +85,8 @@ type fakeTestGo struct {
 	answer func(arguments []string) fakeAnswer
 	mutex  sync.Mutex
 	said   []string
+	// commands are the go tests asked for, as the runner handed them, in the order they started.
+	commands []steward.ToolCommand
 }
 
 func (fake *fakeTestGo) note(line string) {
@@ -102,8 +106,14 @@ func (fake *fakeTestGo) runner() steward.ToolRunner {
 		Find: func(name string) (string, error) { return "/fake/bin/" + name, nil },
 		Run: func(cancel context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
 			words := strings.Join(command.Arguments, " ")
+			fake.mutex.Lock()
+			fake.commands = append(fake.commands, command)
+			fake.mutex.Unlock()
 			fake.note("start " + words)
 			answer := fake.answer(command.Arguments)
+			if answer.finished != nil {
+				defer close(answer.finished)
+			}
 			if answer.announce != nil {
 				close(answer.announce)
 			}
@@ -143,6 +153,8 @@ type planRan struct {
 	ran    TestsRan
 	err    error
 	stderr string
+	// output is the run's standard output whole: the record's frames and the step's own lines.
+	output string
 }
 
 // runPlan runs plan as the one Test step of a verify, its go tests through fake, and reads the record it wrote.
@@ -168,6 +180,7 @@ func runPlan(t *testing.T, plan Plan, fake *fakeTestGo) planRan {
 		Now:              func() time.Time { return start.Add(time.Duration(ticks.Add(1)) * time.Millisecond) },
 		Tools:            fake.runner(),
 	})
+	result.output = standardOutput.String()
 	read, readError := record.ReadLog(&standardOutput, record.ReadOptions{Exit: new(result.exit)})
 	if readError != nil || read.Answer != record.AnswerRead {
 		t.Fatalf("the record doesn't read: %v %v\n%s", readError, read.Refusal, standardOutput.String())
@@ -177,12 +190,17 @@ func runPlan(t *testing.T, plan Plan, fake *fakeTestGo) planRan {
 	return result
 }
 
-// units are the record's units, each its name and outcome, in name order, since jobs side by side report in any.
+// units are the record's units, each its name, the shard it ran as when it ran as one, and its outcome, in name
+// order, since jobs side by side report in any.
 func (result planRan) units() []string {
 	units := []string{}
 	for _, read := range result.record.Objects {
 		if unit, isUnit := read.Object.(record.UnitEnded); isUnit {
-			units = append(units, unit.Name+" "+string(unit.Outcome))
+			shard := ""
+			if unit.Shard != nil {
+				shard = fmt.Sprintf(" shard %d of %d", unit.Shard.Index, unit.Shard.Of)
+			}
+			units = append(units, unit.Name+shard+" "+string(unit.Outcome))
 		}
 	}
 	slices.Sort(units)

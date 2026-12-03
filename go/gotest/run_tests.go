@@ -52,6 +52,16 @@ func (red stoppedAtRed) Error() string {
 // fails without a package saying so, or ends without reporting a package it was handed, is a red of its own, with a
 // Failure in go's words.
 //
+// A sharded package (Plan.Shards) is listed with `go test -list`, its top-level tests dealt into shards, and every
+// shard run side by side as a go test of its own under the same stop, so a red in one stops its siblings and every
+// other job. Each shard is a unit of its own, the package's name with the shard it ran as, its own outcome and
+// seconds and its slowest top-level test, so a reader folds the package's shards by its name; a shard the red stopped
+// is Skipped. Every test its listing holds must end exactly once across the shards, in the shard it was dealt, or each
+// way they missed is a Failure naming the test and its package, written after any failing test's, and the run is red
+// there. A pin its listing doesn't hold is a Failure
+// too, since the plan names a test that isn't there, and a pin of another platform is set aside and said on the
+// step's standard output.
+//
 // The step's own Context bounds everything: at its deadline every go test is stopped, and RunTests answers the
 // deadline's error. A red answers an error saying it, beside its Failures. A plan that doesn't read answers an error
 // and runs nothing.
@@ -87,6 +97,9 @@ func RunTests(stepContext *steward.Context, plan Plan) (TestsRan, error) {
 	// never judged.
 	for _, pass := range passes {
 		for _, job := range pass {
+			if job.sharded != nil {
+				runner.writeSkipped(job.sharded)
+			}
 			for _, invocation := range job.invocations {
 				for _, importPath := range invocation.packages {
 					runner.writeUnit(record.UnitEnded{Name: invocation.unitName(importPath), Outcome: record.StepSkipped})
@@ -119,7 +132,7 @@ type testsRunner struct {
 	red string
 	// halted is an error that ended the run without a red: a go test that couldn't be started, or a refusal.
 	halted error
-	// recorded is every unit written, by its name, so each is written once.
+	// recorded is every unit written, by its name and its shard, so each is written once.
 	recorded map[string]bool
 	// streams is each go test's stream once it started, by its invocation.
 	streams map[*testInvocation]*invocationStream
@@ -139,8 +152,13 @@ func (runner *testsRunner) isStoppedHeld() bool {
 	return runner.red != "" || runner.halted != nil || runner.stepContext.Err() != nil
 }
 
-// runJob runs a job's go tests one after another, each only while the run isn't stopped.
+// runJob runs a job's go tests one after another, each only while the run isn't stopped, or a sharded package's
+// shards.
 func (runner *testsRunner) runJob(job testJob) {
+	if job.sharded != nil {
+		runner.runShardedJob(job)
+		return
+	}
 	for index := range job.invocations {
 		runner.runInvocation(job, &job.invocations[index])
 	}
@@ -159,13 +177,17 @@ func (runner *testsRunner) runInvocation(job testJob, invocation *testInvocation
 	runner.streams[invocation] = stream
 	runner.mutex.Unlock()
 
+	variables, unset := runner.plan.Variables, runner.plan.Unset
+	if invocation.shard > 0 {
+		variables, unset = shardVariables(runner.plan)
+	}
 	result, runError := runner.stepContext.RunTool(steward.Tool{
 		Name:           "go",
 		Arguments:      invocation.arguments,
 		Directory:      runner.plan.Directory,
 		StandardOutput: stream,
-		Variables:      runner.plan.Variables,
-		Unset:          runner.plan.Unset,
+		Variables:      variables,
+		Unset:          unset,
 		Stop:           runner.stop,
 	})
 	stream.flush()
@@ -217,12 +239,16 @@ func (runner *testsRunner) stopAtRed(reason string) {
 	runner.stopAll(stoppedAtRed{reason: reason})
 }
 
-// writeUnit records a unit once, by its name. The mutex is held.
+// writeUnit records a unit once, by its name and the shard it ran as. The mutex is held.
 func (runner *testsRunner) writeUnit(unit record.UnitEnded) {
-	if runner.recorded[unit.Name] {
+	key := unit.Name
+	if unit.Shard != nil {
+		key += fmt.Sprintf(" shard %d of %d", unit.Shard.Index, unit.Shard.Of)
+	}
+	if runner.recorded[key] {
 		return
 	}
-	runner.recorded[unit.Name] = true
+	runner.recorded[key] = true
 	runner.keepUnwritten(runner.stepContext.Unit(unit))
 }
 
@@ -242,8 +268,12 @@ func (runner *testsRunner) runs(passes [][]testJob) []TestRun {
 	runs := []TestRun{}
 	for _, pass := range passes {
 		for _, job := range pass {
-			for index := range job.invocations {
-				stream := runner.streams[&job.invocations[index]]
+			invocations := job.invocations
+			if job.sharded != nil {
+				invocations = job.sharded.invocations
+			}
+			for index := range invocations {
+				stream := runner.streams[&invocations[index]]
 				if stream == nil {
 					continue
 				}
@@ -251,7 +281,7 @@ func (runner *testsRunner) runs(passes [][]testJob) []TestRun {
 				// one run; it fails only on a line past its bound, which the stream already left out.
 				split, _ := SplitRuns(stream.kept.Bytes())
 				for _, run := range split {
-					run.Race = job.invocations[index].race
+					run.Race = invocations[index].race
 					runs = append(runs, run)
 				}
 			}
@@ -360,6 +390,21 @@ func (stream *invocationStream) readLine(line []byte) {
 	if report == nil {
 		report = &packageReport{}
 		stream.reports[event.Package] = report
+	}
+	// A shard's top-level tests are kept for its package's coverage, and its package's end is one shard's, which the
+	// package's one unit is read from in its place.
+	if sharded := stream.invocation.sharded; sharded != nil && stream.invocation.shard > 0 &&
+		event.Package == sharded.row.Package && slices.Contains([]string{"pass", "fail", "skip"}, event.Action) {
+		if unit, isEnd := sharded.readEnd(event, stream.invocation.shard, report); isEnd {
+			stream.reported[event.Package] = true
+			delete(stream.reports, event.Package)
+			runner.writeUnit(unit)
+			if event.Action == "fail" {
+				sharded.red = true
+				stream.writeRed(unit.Name, event, report)
+			}
+			return
+		}
 	}
 	switch {
 	case event.Action == "output":
