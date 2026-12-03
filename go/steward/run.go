@@ -62,6 +62,16 @@ type verbRun struct {
 	// recordFailure is the first object the skeleton couldn't write. A record that doesn't read whole is no
 	// record, so a run that would pass doesn't.
 	recordFailure error
+	// endReason is why a run that judged nothing ended: the first refusal, hold or deadline, written as End's
+	// reason, since such a run has no Failure to say it.
+	endReason string
+}
+
+// because keeps the first reason a run ended without judging, and later ones only on standard error.
+func (run *verbRun) because(reason string) {
+	if run.endReason == "" {
+		run.endReason = reason
+	}
 }
 
 // Run runs the verb its arguments name, writes its record, and answers the exit code: 0 Passed, 1 Failed,
@@ -117,7 +127,16 @@ func Run(project Project, arguments []string, environment Environment) int {
 		outcome = record.OutcomeFailed
 	}
 	run.say("%s %s in %.1fs", parsed.word, outcome, run.secondsSince(run.started))
-	run.write(record.End{Outcome: outcome, Seconds: run.secondsSince(run.started)})
+	end := record.End{Outcome: outcome, Seconds: run.secondsSince(run.started)}
+	if outcome == record.OutcomeRefused || outcome == record.OutcomeNotNow || outcome == record.OutcomeTimedOut {
+		reason := run.endReason
+		if reason == "" {
+			// Unreachable while every such outcome sets a reason, and a record still says something if one doesn't.
+			reason = "the run ended without judging, and no reason was kept"
+		}
+		end.Reason = &reason
+	}
+	run.write(end)
 	if closeFailure := writer.Close(); closeFailure != nil {
 		run.noteRecordFailure(closeFailure)
 	}
@@ -165,6 +184,7 @@ func (run *verbRun) execute() record.Outcome {
 	for _, problem := range []error{run.invocation.verbProblem, run.invocation.argumentProblem, validateProject(run.project), inputProblem} {
 		if problem != nil {
 			fmt.Fprintf(run.environment.StandardError, "steward %s: refused: %s\n", run.invocation.word, problem)
+			run.because(problem.Error())
 			return record.OutcomeRefused
 		}
 	}
@@ -200,6 +220,7 @@ func (run *verbRun) runSteps() record.Outcome {
 		case verbContext.Err() != nil:
 			fmt.Fprintf(run.environment.StandardError, "steward %s: the deadline of %s passed before %s began\n", run.invocation.word, run.held.Deadline, plain(step.Name))
 			run.skip(step, "the deadline passed")
+			run.because(fmt.Sprintf("the deadline of %s passed before %s began", run.held.Deadline, step.Name))
 			outcome = record.OutcomeTimedOut
 		default:
 			outcome = run.runStep(verbContext, step)
@@ -284,15 +305,18 @@ func (run *verbRun) runStep(verbContext context.Context, step Step) record.Outco
 		run.writeFailure(step, fmt.Sprintf("the verb's deadline of %s passed while this step ran", run.held.Deadline))
 		run.endStep(step, record.StepFailed, seconds, "")
 		fmt.Fprintf(run.environment.StandardError, "steward %s: the deadline of %s passed during %s\n", run.invocation.word, run.held.Deadline, plain(step.Name))
+		run.because(fmt.Sprintf("the deadline of %s passed during %s", run.held.Deadline, step.Name))
 		return record.OutcomeTimedOut
 	case errors.As(failure, &refused):
 		// A refusal judged nothing, so the step is Skipped rather than Failed, and the run is Refused.
 		run.endStep(step, record.StepSkipped, seconds, "refused")
 		fmt.Fprintf(run.environment.StandardError, "steward %s: refused by %s: %s\n", run.invocation.word, plain(step.Name), refused.reason)
+		run.because(fmt.Sprintf("refused by %s: %s", step.Name, refused.reason))
 		return record.OutcomeRefused
 	case errors.As(failure, &held):
 		run.endStep(step, record.StepSkipped, seconds, "not now")
 		fmt.Fprintf(run.environment.StandardError, "steward %s: not now, said %s: %s\n", run.invocation.word, plain(step.Name), held.reason)
+		run.because(fmt.Sprintf("not now, said %s: %s", step.Name, held.reason))
 		return record.OutcomeNotNow
 	case stepRecordedFailure:
 		run.endStep(step, record.StepFailed, seconds, "")

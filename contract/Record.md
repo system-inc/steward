@@ -208,6 +208,7 @@ The last object, and only there.
 |---|---|
 | `outcome` | `Passed`, `Failed`, `Refused`, `NotNow` or `TimedOut`, as the exit code names it (Verbs.md, Exit codes) |
 | `seconds` | seconds: the verb's whole time |
+| `reason?` | text, bounded as a message: why, in words. Present exactly when `outcome` is `Refused`, `NotNow` or `TimedOut`, since those runs judged nothing and have no `Failure` to say it; checked right after `outcome`. |
 
 ## Bounds
 
@@ -282,7 +283,7 @@ There is no record, and the outcome is `Failed`. The answer names one reason fro
 A reader stops at the first reason it meets, reading in order:
 
 1. **Each line of a log,** in order: its length (`LineTooLong`), its grammar (`FrameMalformed`, which takes in a `<pieces>` that differs from the object's first frame), its order (`PieceMissing`, `PieceOutOfOrder`, `EndLineRepeated`), then, on an object's first frame, its pieces (`ObjectTooLarge`). Once the end line has arrived, any later frame or end line is `EndLineRepeated`. The end line's count, then its sha256, are checked when it arrives. An object is checked as soon as its last piece arrives, before any later line.
-2. **Each object's shape:** `NotJson` (which takes in a duplicate key, invalid UTF-8 and a lone surrogate), then `TypeUnknown`, then each field the type lists, in the order its table lists them, checked for `FieldMissing`, `FieldWrongType`, `ValueNotInSet` and `FieldPastBound` in that order. A field whose presence depends on another (`Metric.value` on `measured`) is checked right after the field it depends on. A field's own type and count bound are checked before the values it holds, and those values are checked the same way, in the order the field holds them, so the first that fails is named. Then every field the type doesn't list, in the order the object's text holds them, is `FieldUnknown`. `Begin`'s `format` and then `version` are checked before its other fields: absent is `FieldMissing`, the wrong JSON type `FieldWrongType`, and a value of the right type that isn't known `VersionUnknown`.
+2. **Each object's shape:** `NotJson` (which takes in a duplicate key, invalid UTF-8 and a lone surrogate), then `TypeUnknown`, then each field the type lists, in the order its table lists them, checked for `FieldMissing`, `FieldWrongType`, `ValueNotInSet` and `FieldPastBound` in that order. A field whose presence depends on another (`Metric.value` on `measured`, `End.reason` on `outcome`) is checked right after the field it depends on. A field's own type and count bound are checked before the values it holds, and those values are checked the same way, in the order the field holds them, so the first that fails is named. Then every field the type doesn't list, in the order the object's text holds them, is `FieldUnknown`. `Begin`'s `format` and then `version` are checked before its other fields: absent is `FieldMissing`, the wrong JSON type `FieldWrongType`, and a value of the right type that isn't known `VersionUnknown`.
 3. **Each object's place,** in the order of the table below.
 
 | reason | when |
@@ -299,7 +300,7 @@ A reader stops at the first reason it meets, reading in order:
 | `NotJson` | an object's text isn't one JSON object |
 | `TypeUnknown` | a `type` outside the closed set |
 | `VersionUnknown` | `Begin.format` isn't `StewardRecord`, or `Begin.version` isn't a version the reader knows |
-| `FieldMissing` | a field the type requires is absent, or one it requires on a condition that holds (a `Metric`'s `value` when `Measured`) |
+| `FieldMissing` | a field the type requires is absent, or one it requires on a condition that holds (a `Metric`'s `value` when `Measured`, an `End`'s `reason` when it judged nothing) |
 | `FieldWrongType` | a value of another JSON type than its field takes, a `count` written with a fraction or an exponent among them |
 | `ValueNotInSet` | a value outside its field's closed set or grammar |
 | `FieldPastBound` | a value past its bound, or a type's objects past their count |

@@ -119,7 +119,11 @@ func decodeObject(objectType ObjectType, object *jsonValue, text []byte) Object 
 	case TypeLanding:
 		return Landing{Tree: object.member("tree").text, Message: object.member("message").text}
 	case TypeEnd:
-		return End{Outcome: Outcome(object.member("outcome").text), Seconds: object.member("seconds").float()}
+		end := End{Outcome: Outcome(object.member("outcome").text), Seconds: object.member("seconds").float()}
+		if reason := object.member("reason"); reason != nil {
+			end.Reason = &reason.text
+		}
+		return end
 	}
 	// Unreachable: checkObjectShape admits only the types above.
 	return nil

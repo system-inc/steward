@@ -276,8 +276,9 @@ var objectShapes = map[ObjectType]*kind{
 		field{name: "message", kind: messageText},
 	),
 	TypeEnd: shapeKind(
-		field{name: "outcome", kind: enumerationKind("Passed", "Failed", "Refused", "NotNow", "TimedOut")},
+		field{name: "outcome", kind: enumerationKind("Passed", "Failed", "Refused", "NotNow", "TimedOut"), after: endReasonAsOutcome},
 		field{name: "seconds", kind: secondsKind},
+		field{name: "reason", kind: messageText, presence: dependent},
 	),
 }
 
@@ -506,6 +507,24 @@ func metricValueAsMeasured(object *jsonValue, path string) *finding {
 		return fieldFinding(ReasonFieldMissing, valuePath)
 	}
 	return checkValue(&kind{form: formFiniteNumber}, value, valuePath)
+}
+
+// endReasonAsOutcome checks an End's reason right after `outcome`, which decides whether it is there: a run that
+// judged nothing (Refused, NotNow, TimedOut) says why, and one that judged has its Failures instead.
+func endReasonAsOutcome(object *jsonValue, path string) *finding {
+	reasonPath := joinPath(path, "reason")
+	reason := object.member("reason")
+	switch Outcome(object.member("outcome").text) {
+	case OutcomeRefused, OutcomeNotNow, OutcomeTimedOut:
+		if reason == nil {
+			return fieldFinding(ReasonFieldMissing, reasonPath)
+		}
+		return checkValue(messageText, reason, reasonPath)
+	}
+	if reason != nil {
+		return fieldFinding(ReasonFieldUnknown, reasonPath)
+	}
+	return nil
 }
 
 // joinPath names a field inside another, keys and array indices joined by dots.

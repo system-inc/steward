@@ -360,6 +360,9 @@ type End struct {
 	Outcome Outcome
 	// Seconds is the verb's whole time.
 	Seconds float64
+	// Reason says why in words, and is there exactly when Outcome is Refused, NotNow or TimedOut, since those runs
+	// judged nothing and have no Failure to say it.
+	Reason *string
 }
 
 // Type is Begin's object type.

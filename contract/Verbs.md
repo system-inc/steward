@@ -65,7 +65,7 @@ A verb's work is a sequence of steps, each with its project's own name and a pha
 
 **Fail fast.** The first failed step ends the verb. Every step after it is recorded `Skipped`. The cheapest refusals go first (`Preflight`), so a change that can't pass learns it in seconds.
 
-**Measure last.** Measurement runs after every other step has passed, never before, so a red run pays nothing for a number it doesn't need, and a number is only ever taken of a change that is otherwise good.
+**Measure last.** Measurement runs after every step that judges the change (`Preflight`, `Build`, `Check`, `Test`) has passed, never before, so a red run pays nothing for a number it doesn't need, and a number is only ever taken of a change that is otherwise good. Phase order gives this: `Package`, `Publish` and `Deploy` come after `Measure` because they ship what was already judged, not because they judge it.
 
 ### Output
 
@@ -83,7 +83,7 @@ On a `Fill` event it judges the base as it would a candidate, keeps what it warm
 
 ### measure
 
-How fast is it? Measures the project on its named reference: a machine and a commit the project names, so numbers compare across runs. Runs only on a quiet machine, and exits 75 when it can't get one. Prints a `Metric` for each measurement and one `Baseline` holding what the next run compares against. Each metric is compared by name against `STEWARD_BASELINE`; the project declares, per metric, whether a change past a bound fails the run.
+How fast is it? Measures the project on its named reference: a machine and a commit the project names, so numbers compare across runs. Runs only on a quiet machine, and exits 75 when it can't get one. Prints a `Metric` for each measurement and one `Baseline` holding what the next run compares against. The project compares each metric by name against what its own last `Baseline` held, handed back in `STEWARD_BASELINE`, since only the project knows what it kept there. A change past a bound the project keeps fails the run, with a `Failure` naming the metric and both numbers.
 
 ### release
 

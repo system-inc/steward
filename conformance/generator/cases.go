@@ -480,7 +480,7 @@ func recordCases() []testCase {
 		name: "NotesRecordSaysFailedWithoutAnExit", description: "Handed no exit, a failed step under an End that says Passed still reads failed.",
 		fileObjects: saysFailed, expected: read("Failed", saysFailed, note{Note: "RecordSaysFailed"}),
 	})
-	notNowNeverEnded := []string{beginVerify, testsStarted, `{"type":"End","outcome":"NotNow","seconds":0.1}`}
+	notNowNeverEnded := []string{beginVerify, testsStarted, `{"type":"End","outcome":"NotNow","seconds":0.1,"reason":"not now, said Tests: the machine isn't quiet"}`}
 	add(testCase{
 		name: "NotesLeaveNotNowAsItIs", description: "A note that fails a record leaves an exit's NotNow as it is.",
 		lines: framedLog(notNowNeverEnded), exit: exitCode(75),
@@ -524,5 +524,14 @@ func recordCases() []testCase {
 	objectRefusal("RefusesACountPastWhatAFloatHoldsExactly", "A count above 9,007,199,254,740,991.", 6, `{"type":"Count","name":"packages run","value":9007199254740992}`, "ValueNotInSet", "value")
 	objectRefusal("RefusesAPathWithAnEmptySegment", "A relative path's segments are never empty.", 4, `{"type":"Finding","step":"Build","file":"reader//frames.go","rule":"r","message":"m"}`, "ValueNotInSet", "file")
 	objectRefusal("RefusesAPathWithADotSegment", "A relative path's segments are never `.`.", 4, `{"type":"Finding","step":"Build","file":"./reader/frames.go","rule":"r","message":"m"}`, "ValueNotInSet", "file")
+	// A run that judged nothing says why in End's reason.
+	refusedRun := []string{beginVerify, `{"type":"End","outcome":"Refused","seconds":0.01,"reason":"STEWARD_EVENT holds Merge, which isn't Land, Fill, Push or Ask"}`}
+	add(testCase{
+		name: "ReadsARefusedRunWithItsReason", description: "A run refused before any step, saying why in End's reason.",
+		lines: framedLog(refusedRun), exit: exitCode(2), expected: read("Refused", refusedRun),
+	})
+	objectRefusal("RefusesAnEndThatJudgedNothingWithoutAReason", "A TimedOut End with no reason.", 6, `{"type":"End","outcome":"TimedOut","seconds":90}`, "FieldMissing", "reason")
+	objectRefusal("RefusesAReasonOnAnEndThatJudged", "A Passed End has its record to speak for it, and no reason.", 6, `{"type":"End","outcome":"Passed","seconds":830.1,"reason":"all good"}`, "FieldUnknown", "reason")
+	objectRefusal("RefusesAReasonBeforeTheSecondsItFollows", "reason is checked right after outcome, so a missing reason is met before missing seconds.", 6, `{"type":"End","outcome":"NotNow"}`, "FieldMissing", "reason")
 	return cases
 }

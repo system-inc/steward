@@ -52,6 +52,7 @@ func (run *verbRun) explain() record.Outcome {
 	readable := describeRecordAt(&words, run.invocation.path, run.environment.WorkingDirectory)
 	run.say("%s", strings.TrimSuffix(words.String(), "\n"))
 	if !readable {
+		run.because("the record named didn't read as a record")
 		return record.OutcomeRefused
 	}
 	return record.OutcomePassed

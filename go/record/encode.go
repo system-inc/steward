@@ -368,6 +368,7 @@ func encodeObject(object Object) ([]byte, *finding) {
 	case End:
 		builder.exact("outcome", string(value.Outcome))
 		builder.number("seconds", value.Seconds)
+		builder.optionalText("reason", value.Reason, messageBound)
 	}
 	if encoder.failed != nil {
 		return nil, encoder.failed

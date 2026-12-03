@@ -24,7 +24,8 @@
         {
             "type": "End",
             "outcome": "NotNow",
-            "seconds": 0.1
+            "seconds": 0.1,
+            "reason": "not now, said Tests: the machine isn't quiet"
         }
     ]
 }
