@@ -244,11 +244,11 @@ func TestExplainRerunsSaysWhyEachRunsPackagesRan(t *testing.T) {
 		t.Errorf("the report says %v was unread", report.Unread)
 	}
 	want := []Rerun{
-		{Run: 0, Package: "example.com/fixture/alpha", Cause: "its test binary is the last run's, so an input it " +
+		{Run: 0, Work: "go-build1", Package: "example.com/fixture/alpha", Cause: "its test binary is the last run's, so an input it " +
 			"reads changed: it reads alpha/data.txt, which changed since the last run"},
-		{Run: 0, Package: "example.com/fixture/beta", Cause: "its test binary is new since the last run",
+		{Run: 0, Work: "go-build1", Package: "example.com/fixture/beta", Cause: "its test binary is new since the last run",
 			LogMissing: "its work directory go-build1 holds none of it"},
-		{Run: 1, Package: "example.com/fixture/alpha", Cause: "unexplained: its test binary is the last run's, and no " +
+		{Run: 1, Work: "go-build2", Package: "example.com/fixture/alpha", Cause: "unexplained: its test binary is the last run's, and no " +
 			"path or variable the record names moved", LogMissing: "its work directory go-build2 isn't in the work folder"},
 	}
 	if !slices.Equal(report.Reruns, want) {
@@ -312,7 +312,7 @@ func TestExplainRerunsSaysWhatItCouldNotRead(t *testing.T) {
 			t.Errorf("the report's unread %q doesn't say %q", unread, said)
 		}
 	}
-	want := []Rerun{{Run: 0, Package: "example.com/fixture/alpha", Cause: "unexplained: its test binary is the last " +
+	want := []Rerun{{Run: 0, Work: "go-build2", Package: "example.com/fixture/alpha", Cause: "unexplained: its test binary is the last " +
 		"run's, and no path or variable the record names moved", LogMissing: "its work directory go-build2 holds none of it"}}
 	if !slices.Equal(report.Reruns, want) {
 		t.Errorf("the reruns are %+v, want %+v", report.Reruns, want)

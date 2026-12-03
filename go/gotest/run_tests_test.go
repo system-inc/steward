@@ -245,7 +245,7 @@ func everyRunExplained(ran TestsRan) *RerunReport {
 	report := &RerunReport{}
 	for index := range ran.Runs {
 		for _, unit := range ran.Units {
-			report.Reruns = append(report.Reruns, Rerun{Run: index, Package: unit.Package,
+			report.Reruns = append(report.Reruns, Rerun{Run: index, Work: ran.Runs[index].Work, Package: unit.Package,
 				Cause: fmt.Sprintf("run %d of %s", index, unit.Package)})
 		}
 	}
@@ -624,6 +624,44 @@ func TestAUnitGetsTheWhyOfItsOwnRunAndPackage(t *testing.T) {
 		alphaPackage + " 0 " + alphaPackage,
 		betaPackage + " 0 " + betaPackage,
 		racyPackage + " -race -1 " + racyPackage,
+	})
+}
+
+// TestAUnitGetsNoWhyFromAnotherGoTest runs alpha, then alpha's race run, each go test naming its work directory, and
+// hands WriteUnits a report whose reruns name the runs in the other order: neither unit takes the other go test's
+// Why. With the runs in their own order each takes its own.
+func TestAUnitGetsNoWhyFromAnotherGoTest(t *testing.T) {
+	t.Parallel()
+	fake := &fakeTestGo{answer: func(arguments []string) fakeAnswer {
+		work := "/tmp/go-build-plain"
+		if isRace(arguments) {
+			work = "/tmp/go-build-race"
+		}
+		return fakeAnswer{stream: workLine(work) + streamOf(t, "plain.jsonl", alphaPackage)}
+	}}
+	plan := Plan{Module: fixtureModule, Packages: []string{alphaPackage}, Races: []RaceToken{{Package: alphaPackage}}}
+	explained := func(swapped bool) func(ran TestsRan) *RerunReport {
+		return func(ran TestsRan) *RerunReport {
+			report := &RerunReport{}
+			for index, run := range ran.Runs {
+				if swapped {
+					run = ran.Runs[len(ran.Runs)-1-index]
+				}
+				report.Reruns = append(report.Reruns, Rerun{Run: index, Work: run.Work, Package: alphaPackage,
+					Cause: "explained by " + run.Work})
+			}
+			return report
+		}
+	}
+	swapped := runPlanWith(t, plan, fake, planOptions{explain: explained(true)})
+	expectEqual(t, "the units and their whys with the runs swapped", swapped.whys(), []string{
+		alphaPackage + " -race Passed | -",
+		alphaPackage + " Passed | -",
+	})
+	own := runPlanWith(t, plan, fake, planOptions{explain: explained(false)})
+	expectEqual(t, "the units and their whys with the runs in order", own.whys(), []string{
+		alphaPackage + " -race Passed | explained by go-build-race",
+		alphaPackage + " Passed | explained by go-build-plain",
 	})
 }
 

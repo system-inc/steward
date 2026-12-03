@@ -64,9 +64,11 @@ type RerunInputs struct {
 // Rerun is why one package ran in one of the runs. Its run and package are what TestsRan.WriteUnits matches it to a
 // unit by.
 type Rerun struct {
-	// Run is the run's index in RerunInputs.Runs, which is the run's index in TestsRan.Runs when the runs are handed as
-	// RunTests answered them.
+	// Run is the run's index in RerunInputs.Runs.
 	Run int
+	// Work is the run's work directory as TestRun.Work names it, which no other go test shares, so WriteUnits matches a
+	// unit to its rerun by the go test that ran it, never by where a run sat in a list.
+	Work string
 	// Package is the import path of the package that ran, as a TestUnit names its Package.
 	Package string
 	// Cause is why it ran (CauseOfRerun).
@@ -168,6 +170,7 @@ func ExplainReruns(inputs RerunInputs) (RerunReport, error) {
 			}
 			report.Reruns = append(report.Reruns, Rerun{
 				Run:        runIndex,
+				Work:       run.Work,
 				Package:    ranPackage,
 				Cause:      CauseOfRerun(ranPackage, runBinaries, runLast, inputs.Environment, changed),
 				LogMissing: unfound,

@@ -52,9 +52,11 @@ type TestUnit struct {
 var ErrUnitsWritten = errors.New("gotest: the run's units are written already, and a unit is written once")
 
 // WriteUnits writes each of the run's units to the record once, in the order RunTests read them. A unit that ran,
-// Passed or Failed, carries as its Why the Why of report's Rerun for its own run and package, when report holds one;
-// a Replayed or Skipped unit never does, since it didn't run. report is ExplainReruns' answer to the runs as
-// TestsRan.Runs gives them, in that order, so a Rerun's Run is a unit's; nil writes every unit with no Why. Every unit
+// Passed or Failed, carries as its Why the Why of report's Rerun for its own go test and package, when report holds
+// one; a Replayed or Skipped unit never does, since it didn't run. report is ExplainReruns' answer to the runs as
+// TestsRan.Runs gives them, in that order, so a Rerun's Run is a unit's, and a Rerun whose work directory isn't its
+// go test's gives no Why, which catches runs handed in another order wherever they named one (-work); nil writes
+// every unit with no Why. Every unit
 // is written though one isn't taken, and the first refusal is answered. A second call, of this TestsRan or a copy,
 // writes nothing and answers ErrUnitsWritten.
 func (ran TestsRan) WriteUnits(stepContext *steward.Context, report *RerunReport) error {
@@ -62,22 +64,26 @@ func (ran TestsRan) WriteUnits(stepContext *steward.Context, report *RerunReport
 	if ran.written == nil || !ran.written.CompareAndSwap(false, true) {
 		return ErrUnitsWritten
 	}
+	// A unit is matched to its rerun by its go test's place in TestsRan.Runs and its package, and only when the
+	// rerun names the same work directory as that go test, so a report made from the runs in another order, or from
+	// other runs, gives a unit no Why rather than another's wherever the go tests named their work directories.
 	type runPackage struct {
 		run         int
 		packageName string
 	}
-	whys := map[runPackage]string{}
+	reruns := map[runPackage]Rerun{}
 	if report != nil {
 		for _, rerun := range report.Reruns {
-			whys[runPackage{run: rerun.Run, packageName: rerun.Package}] = rerun.Why()
+			reruns[runPackage{run: rerun.Run, packageName: rerun.Package}] = rerun
 		}
 	}
 	var unwritten error
 	for _, held := range ran.Units {
 		unit := held.Unit
 		if unit.Outcome == record.StepPassed || unit.Outcome == record.StepFailed {
-			if why, explained := whys[runPackage{run: held.Run, packageName: held.Package}]; explained {
-				unit.Why = new(why)
+			rerun, explained := reruns[runPackage{run: held.Run, packageName: held.Package}]
+			if explained && held.Run < len(ran.Runs) && rerun.Work == ran.Runs[held.Run].Work {
+				unit.Why = new(rerun.Why())
 			}
 		}
 		if writeError := stepContext.Unit(unit); writeError != nil && unwritten == nil {
