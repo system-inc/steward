@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -24,16 +26,35 @@ const ToolOutputKept = 4 << 20
 // two writes is taken out only once the line is whole, and a line longer than this is passed on as it stands.
 const lineHeldMost = 64 << 10
 
+// DefaultHeldOutputBound is how long RunTool waits, once a tool has exited, for its output to end when the
+// Tool names no bound of its own. A tool's output ends when every program holding it has closed it, and a
+// program the tool started and left running may hold it long after the tool is gone.
+const DefaultHeldOutputBound = 10 * time.Second
+
 // ToolRunner is how a run starts outside programs for its steps. FromProcess wires the real ones; a test hands
 // fakes, so no test starts a program. Its zero value runs nothing, and a step that asks is refused.
 type ToolRunner struct {
 	// Find answers the path of the program a name names, looked up on the path the steward runs with, or an
 	// error when it isn't there.
 	Find func(name string) (string, error)
-	// Run runs one program to its end and answers its exit code: 0, another code it exited with, or -1 when a
-	// signal stopped it. It stops the program when cancel ends, and answers an error only when the program
-	// couldn't be started or waited for.
-	Run func(cancel context.Context, command ToolCommand) (int, error)
+	// Run runs one program until it exits and answers how it exited. It stops the program when cancel ends,
+	// and answers an error only when the program couldn't be started or waited for. It may answer before the
+	// program's output has ended, since something the program started can hold it open after the program is
+	// gone: the ToolExit says how RunTool waits for the rest, and how it stops waiting.
+	Run func(cancel context.Context, command ToolCommand) (ToolExit, error)
+}
+
+// ToolExit is how a program a ToolRunner ran exited, and how to wait for the rest of its output.
+type ToolExit struct {
+	// Code is the code it exited with: 0, another code, or -1 when a signal stopped it.
+	Code int
+	// OutputEnded is closed once nothing more of the program's output will be written to the command's
+	// writers. Nil means it has ended already, as it has for a runner that answers only once all of it is read.
+	OutputEnded <-chan struct{}
+	// StopReading gives up on output still held open: what is still being read stops, and OutputEnded then
+	// closes promptly. RunTool calls it once the output has stayed open past the tool's bound, so a runner that
+	// sets OutputEnded sets this too, or a run whose output is never let go waits on it without end.
+	StopReading func()
 }
 
 // ToolCommand is one program for a ToolRunner to run.
@@ -43,6 +64,13 @@ type ToolCommand struct {
 	Arguments []string
 	// Directory is where it runs, an absolute path under the project's root.
 	Directory string
+	// Variables are every variable the program runs with, as name=value, sorted by name and each name once:
+	// the run's own Environment.Variables with the Tool's set over them and its unset taken out. A runner
+	// hands the program these, and nothing of its own process's.
+	Variables []string
+	// StandardInput is what the program reads on its standard input. It is never nil: a Tool that gives none
+	// hands an empty reader, so a program never reads the steward's own standard input.
+	StandardInput io.Reader
 	// StandardOutput and StandardError take what the program writes on each. They may be the same writer, and
 	// then it is written to from one goroutine at a time.
 	StandardOutput io.Writer
@@ -60,10 +88,25 @@ type Tool struct {
 	// that reads it, such as one that parses a tool's report. The result's Output then keeps standard error
 	// alone. Unset, both streams go to Output, in the order the tool wrote them.
 	StandardOutput io.Writer
+	// StandardInput is what the tool reads on its standard input. Nil is none: the tool reads an empty input,
+	// never the steward's own. The run doesn't wait on a reader that blocks: once the tool exits its input is
+	// let go, and a read still under way then ends unheard.
+	StandardInput io.Reader
+	// Variables are set for the tool over the run's own Environment.Variables, replacing any of the same name,
+	// and Unset names variables of the run's that the tool runs without. Neither ever reads the process's own
+	// variables. A name in both is refused as an error to the step, since the step asked for two things at once.
+	Variables map[string]string
+	Unset     []string
+	// HeldOutputBound is how long RunTool waits, once the tool has exited, for its output to end. Something
+	// the tool started may hold its output open after it exits; past the bound RunTool stops waiting, keeps
+	// what was said, and the result's HeldOutput says so. Zero is DefaultHeldOutputBound.
+	HeldOutputBound time.Duration
 }
 
 // ToolResult is how a tool's run ended, and what it said.
 type ToolResult struct {
+	// Tool is the program's name, as the step gave it.
+	Tool string
 	// ExitCode is the code the tool exited with, -1 when a signal stopped it.
 	ExitCode int
 	// Output is the end of what the tool said, at most ToolOutputKept bytes, with the project's root taken out
@@ -71,8 +114,12 @@ type ToolResult struct {
 	Output []byte
 	// OutputCut is how many bytes the tool said before Output that weren't kept, 0 when Output is all of it.
 	OutputCut int64
-	// Seconds is how long it ran.
+	// Seconds is how long it ran, until its output ended or RunTool stopped waiting for it.
 	Seconds float64
+	// HeldOutput is true when the tool exited and something it started still held its output open past the
+	// tool's HeldOutputBound, so RunTool stopped waiting and Output holds what was said until then. It fails
+	// nothing by itself: the step decides, and HeldOutputMessage words it.
+	HeldOutput bool
 }
 
 // Failed says whether the tool exited with any code but 0.
@@ -80,21 +127,37 @@ func (result ToolResult) Failed() bool {
 	return result.ExitCode != 0
 }
 
+// HeldOutputMessage says, in a sentence a step can give a Failure, that the tool exited and something it started
+// still held its output, and is empty when nothing did.
+func (result ToolResult) HeldOutputMessage() string {
+	if !result.HeldOutput {
+		return ""
+	}
+	return fmt.Sprintf("%s exited, and something it started still held its output open, so the steward stopped waiting and kept what was said until then", result.Tool)
+}
+
 // Lines are Output's last lines held to a Failure's bounds, ready for its Lines: at most 30, the first saying
 // how many came before when there were more, each at most 400 characters. When Output was cut, its first line
-// is left out, since it may be the end of a line whose start wasn't kept.
+// is left out, since it may be the end of a line whose start wasn't kept. When the output was held open past
+// its bound, the last line is HeldOutputMessage, so a Failure built from them says why the output may stop short.
 func (result ToolResult) Lines() []string {
 	text := string(result.Output)
 	if result.OutputCut > 0 {
 		_, text, _ = strings.Cut(text, "\n")
 	}
 	text = strings.TrimRight(text, "\r\n")
-	if text == "" {
-		return nil
+	var lines []string
+	if text != "" {
+		lines = strings.Split(text, "\n")
+		for index, line := range lines {
+			lines[index] = strings.TrimSuffix(line, "\r")
+		}
 	}
-	lines := strings.Split(text, "\n")
-	for index, line := range lines {
-		lines[index] = strings.TrimSuffix(line, "\r")
+	if result.HeldOutput {
+		lines = append(lines, result.HeldOutputMessage())
+	}
+	if len(lines) == 0 {
+		return nil
 	}
 	return record.FailureLines(lines)
 }
@@ -108,6 +171,11 @@ func (result ToolResult) Lines() []string {
 // Environment was handed no ToolRunner. A program that ran and exited with another code than 0 is no error:
 // the result says it failed, and the step words why. Only a program that couldn't be started, or a deadline,
 // answers an error.
+//
+// Once the program exits, RunTool waits for its output to end for at most the tool's HeldOutputBound, since a
+// program it left running may hold that output open without end. Past the bound it stops reading, keeps what
+// was said, and the result's HeldOutput says so. It never signals what the program left running: the runner
+// stops only the program it started, and only when the deadline passes.
 func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 	run := stepContext.run
 	if run.environment.Tools.Find == nil || run.environment.Tools.Run == nil {
@@ -115,6 +183,10 @@ func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 	}
 	if tool.Directory != "" && !isRelativePath(tool.Directory) {
 		return ToolResult{}, fmt.Errorf("steward: a tool runs in a directory relative to the project's root, with no empty, . or .. segment, and was given %q", tool.Directory)
+	}
+	variables, failure := toolVariables(run.environment.Variables, tool)
+	if failure != nil {
+		return ToolResult{}, failure
 	}
 	program, failure := run.environment.Tools.Find(tool.Name)
 	if failure != nil {
@@ -131,17 +203,31 @@ func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 		Path:           program,
 		Arguments:      slices.Clone(tool.Arguments),
 		Directory:      directory,
+		Variables:      variables,
+		StandardInput:  tool.StandardInput,
 		StandardOutput: said,
 		StandardError:  said,
+	}
+	if command.StandardInput == nil {
+		command.StandardInput = strings.NewReader("")
 	}
 	if tool.StandardOutput != nil {
 		command.StandardOutput = tool.StandardOutput
 	}
+	bound := tool.HeldOutputBound
+	if bound <= 0 {
+		bound = DefaultHeldOutputBound
+	}
 	began := run.environment.Now()
-	exitCode, failure := run.environment.Tools.Run(stepContext, command)
+	exit, failure := run.environment.Tools.Run(stepContext, command)
+	heldOutput := awaitOutput(exit, bound)
 	said.flush()
 	output, cut := kept.contents()
-	result := ToolResult{ExitCode: exitCode, Output: output, OutputCut: cut, Seconds: run.secondsSince(began)}
+	result := ToolResult{Tool: tool.Name, ExitCode: exit.Code, Output: output, OutputCut: cut, Seconds: run.secondsSince(began), HeldOutput: heldOutput}
+	if heldOutput {
+		// Every reader has stopped by now, so this line follows the tool's last words rather than crossing them.
+		fmt.Fprintf(stepContext.StandardError, "%s\n", result.HeldOutputMessage())
+	}
 	if stepContext.Err() != nil {
 		return result, stepContext.Err()
 	}
@@ -149,6 +235,56 @@ func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 		return result, fmt.Errorf("%s couldn't be run: %v", tool.Name, failure)
 	}
 	return result, nil
+}
+
+// toolVariables are the variables a tool runs with: the run's own, with the tool's set over them and its unset
+// taken out, as name=value sorted by name, each name once, so the same run hands the same tool the same list.
+// A name both set and unset, or one no program could be handed, is an error to the step.
+func toolVariables(runVariables map[string]string, tool Tool) ([]string, error) {
+	for name := range tool.Variables {
+		if name == "" || strings.ContainsAny(name, "=\x00") {
+			return nil, fmt.Errorf("steward: %s is given a variable named %q, and a variable's name is not empty and holds no = or NUL", tool.Name, name)
+		}
+	}
+	for _, name := range tool.Unset {
+		if _, set := tool.Variables[name]; set {
+			return nil, fmt.Errorf("steward: %s is given the variable %s both to set and to unset, and a tool's variable is one or the other", tool.Name, name)
+		}
+	}
+	merged := maps.Clone(runVariables)
+	if merged == nil {
+		merged = map[string]string{}
+	}
+	maps.Copy(merged, tool.Variables)
+	for _, name := range tool.Unset {
+		delete(merged, name)
+	}
+	variables := make([]string, 0, len(merged))
+	for _, name := range slices.Sorted(maps.Keys(merged)) {
+		variables = append(variables, name+"="+merged[name])
+	}
+	return variables, nil
+}
+
+// awaitOutput waits for a program's output to end once it has exited, for at most bound, and answers whether
+// it was still held open then. Past the bound it stops the reading and waits only for the readers to return,
+// which they do promptly, so what was kept is never read while a reader may still write to it.
+func awaitOutput(exit ToolExit, bound time.Duration) bool {
+	if exit.OutputEnded == nil {
+		return false
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-exit.OutputEnded:
+		return false
+	case <-timer.C:
+	}
+	if exit.StopReading != nil {
+		exit.StopReading()
+	}
+	<-exit.OutputEnded
+	return true
 }
 
 // tailBuffer keeps the last limit bytes written to it, and counts the bytes it let go.
@@ -228,22 +364,115 @@ func (lines *rootLines) pass(line []byte) {
 	_, _ = lines.person.Write(relative)
 }
 
-// runToolCommand runs one program with os/exec, its variables the process's own, and stops it when cancel
-// ends.
-func runToolCommand(cancel context.Context, tool ToolCommand) (int, error) {
+// runToolCommand runs one program with os/exec, with the command's variables and none of the process's own, and
+// answers once it exits. When cancel ends, exec.CommandContext kills the process its own start returned, and
+// nothing else: what the program started is never signalled.
+//
+// The program's streams are pipes the steward opens itself, handed to it as files, so os/exec copies nothing
+// and its Wait answers as the program exits; the wait for the output's end is RunTool's, bounded. exec's own
+// WaitDelay closes held pipes too, but says so only for a program that exited 0, and a tool that failed and
+// left something holding its output must be named all the same.
+func runToolCommand(cancel context.Context, tool ToolCommand) (ToolExit, error) {
 	command := exec.CommandContext(cancel, tool.Path, tool.Arguments...)
 	command.Dir = tool.Directory
-	command.Stdout = tool.StandardOutput
-	command.Stderr = tool.StandardError
-	// A child the program left holding its output would keep the run waiting once the program is stopped.
-	command.WaitDelay = time.Second
-	failure := command.Run()
+	// A nil Env hands the program the process's own variables, so an empty list stays an empty one.
+	command.Env = slices.Clone(tool.Variables)
+	if command.Env == nil {
+		command.Env = []string{}
+	}
+
+	// One writer for both streams is one pipe, so the program's words reach it in the order it wrote them.
+	writers := []io.Writer{tool.StandardOutput}
+	if !sameWriter(tool.StandardOutput, tool.StandardError) {
+		writers = append(writers, tool.StandardError)
+	}
+	var readingEnds, writingEnds []*os.File
+	for range len(writers) + 1 {
+		reading, writing, failure := os.Pipe()
+		if failure != nil {
+			closeFiles(readingEnds)
+			closeFiles(writingEnds)
+			return ToolExit{Code: -1}, failure
+		}
+		readingEnds = append(readingEnds, reading)
+		writingEnds = append(writingEnds, writing)
+	}
+	// The last pipe is the program's standard input: it reads one end, and the steward writes the other.
+	inputReading, inputWriting := readingEnds[len(writers)], writingEnds[len(writers)]
+	outputReading, outputWriting := readingEnds[:len(writers)], writingEnds[:len(writers)]
+	command.Stdin = inputReading
+	command.Stdout = outputWriting[0]
+	command.Stderr = outputWriting[len(outputWriting)-1]
+
+	startFailure := command.Start()
+	// The program holds its own copies of the ends it was handed. The steward's are closed, so each output
+	// ends once the program, and whatever it started, close theirs.
+	closeFiles(outputWriting)
+	_ = inputReading.Close()
+	if startFailure != nil {
+		closeFiles(outputReading)
+		_ = inputWriting.Close()
+		return ToolExit{Code: -1}, startFailure
+	}
+
+	var inputClosing sync.Once
+	closeInput := func() { inputClosing.Do(func() { _ = inputWriting.Close() }) }
+	go func() {
+		// A program that exits without reading all of its input ends this copy with a broken pipe, which is
+		// no failure of the program's.
+		if tool.StandardInput != nil {
+			_, _ = io.Copy(inputWriting, tool.StandardInput)
+		}
+		closeInput()
+	}()
+
+	var closing sync.Once
+	stopReading := func() { closing.Do(func() { closeFiles(outputReading) }) }
+	outputEnded := make(chan struct{})
+	var readers sync.WaitGroup
+	for index, reading := range outputReading {
+		writer := writers[index]
+		readers.Go(func() {
+			// A read ended by stopReading closing the pipe ends what is kept, and is no failure.
+			_, _ = io.Copy(writer, reading)
+		})
+	}
+	go func() {
+		readers.Wait()
+		stopReading()
+		close(outputEnded)
+	}()
+
+	waitFailure := command.Wait()
+	// An input the program never read is let go once it has exited, so the copy above ends as soon as the
+	// step's reader returns, and never holds a run open.
+	closeInput()
+	exit := ToolExit{OutputEnded: outputEnded, StopReading: stopReading}
 	var exitError *exec.ExitError
-	if errors.As(failure, &exitError) {
-		return exitError.ExitCode(), nil
+	switch {
+	case errors.As(waitFailure, &exitError):
+		exit.Code = exitError.ExitCode()
+	case waitFailure != nil:
+		exit.Code = -1
+		return exit, waitFailure
 	}
-	if failure != nil {
-		return -1, failure
+	return exit, nil
+}
+
+// closeFiles closes each file, for pipe ends whose close can fail only when they are closed already.
+func closeFiles(files []*os.File) {
+	for _, file := range files {
+		_ = file.Close()
 	}
-	return 0, nil
+}
+
+// sameWriter says whether two writers are one, as os/exec decides it: equal, where their type can be compared
+// at all. A type that can't be compared panics on ==, and two such writers are taken as two.
+func sameWriter(first io.Writer, second io.Writer) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return first == second
 }
