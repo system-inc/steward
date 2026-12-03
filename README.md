@@ -1,0 +1,33 @@
+# steward
+
+Every project has a steward: its own developer and continuous integration command, never shipped to its users, always built from the checkout it judges, holding what that project means by good. A steward is entrusted with something on others' behalf and answers for its condition.
+
+```
+steward verify      is this change good?
+steward measure     how fast is it, on the project's named reference?
+steward release     build, sign, package, publish
+steward generate    rebuild everything derived, then fail on drift
+steward explain     what this project checks and needs; a record in plain words
+```
+
+A steward knows its project and nothing about where it runs. A terminal, a continuous integration service and a merge queue run the same verb the same way, and they meet only through the record: typed lines every runner reads the same way.
+
+## This repository
+
+```
+contract/        the record format (Record.md) and the verbs' rules (Verbs.md), as a spec
+conformance/     fixtures every implementation must pass: the same records in, the same verdicts and refusals out
+go/              the Go module, github.com/system-inc/steward/go
+typescript/      the npm package, @system-inc/steward
+```
+
+The contract is the steward. Each implementation speaks it, and the conformance suite holds every one of them to it with the same fixtures. A change to the contract lands with its fixtures and every implementation in the same pull request.
+
+A project imports the library by version, a module or a package, and keeps only its own recipes: its steps, its checks, its measurements.
+
+## Rules of this repository
+
+- **Names no project.** Nothing here names a project that uses it or a machine it runs on.
+- **Fails closed.** A step that didn't run never reads as passed, a missing fact never reads as unchanged, and an unreadable record is no record, said why.
+- **Hermetic tests.** A test reads only this repository and its own temporary directory, and starts no outside tool.
+- **Through a pull request.** Changes reach main only through a pull request judged by this repository's own steward, and every version is tagged only with a person's yes, since a published version is permanent.
