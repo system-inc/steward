@@ -16,9 +16,17 @@ import (
 // The writer encodes each object itself rather than through encoding/json, so the fields come out in
 // their table's order and every text is held to its bound on the way, shortened and saying so.
 
-// encoder gathers the first field that can't be written at all, such as a number no JSON holds.
+// encoder gathers the first field that can't be written at all, such as a number no JSON holds, and takes the
+// roots it is handed out of every free text it writes.
 type encoder struct {
 	failed *finding
+	roots  []string
+}
+
+// free readies free text for its field: each root taken out first, so a path is never cut in the middle, then
+// held to its bound.
+func (encoder *encoder) free(value string, bound int) string {
+	return shorten(RelativeToRoots(value, encoder.roots...), bound)
 }
 
 func (encoder *encoder) fail(failed *finding) {
@@ -51,10 +59,10 @@ func (builder *objectBuilder) key(name string) {
 	builder.buffer = append(builder.buffer, ':')
 }
 
-// text writes free text, shortened to its bound.
+// text writes free text, with the roots taken out and shortened to its bound.
 func (builder *objectBuilder) text(name string, value string, bound int) {
 	builder.key(name)
-	builder.buffer = appendString(builder.buffer, shorten(value, bound))
+	builder.buffer = appendString(builder.buffer, builder.encoder.free(value, bound))
 }
 
 func (builder *objectBuilder) optionalText(name string, value *string, bound int) {
@@ -141,7 +149,7 @@ func (builder *objectBuilder) texts(name string, values []string, bound int) {
 		if index > 0 {
 			builder.buffer = append(builder.buffer, ',')
 		}
-		builder.buffer = appendString(builder.buffer, shorten(value, bound))
+		builder.buffer = appendString(builder.buffer, builder.encoder.free(value, bound))
 	}
 	builder.buffer = append(builder.buffer, ']')
 }
@@ -150,7 +158,7 @@ func (builder *objectBuilder) texts(name string, values []string, bound int) {
 func (builder *objectBuilder) textMap(name string, values map[string]string) {
 	child := builder.child(name)
 	for _, key := range slices.Sorted(maps.Keys(values)) {
-		child.text(shorten(key, textBound), values[key], textBound)
+		child.text(builder.encoder.free(key, textBound), values[key], textBound)
 	}
 	builder.nested(name, child)
 }
@@ -173,15 +181,20 @@ func shorten(value string, bound int) string {
 	return value[:cut] + marker
 }
 
-// shortenLines keeps a tool's last lines, since its last lines say most about a failure. Past the bound,
-// the first line kept says how many came before and from how many.
-func shortenLines(lines []string) []string {
-	if len(lines) <= linesBound {
-		return lines
+// FailureLines holds a tool's lines to a Failure's bounds, as the writer does: its last lines, since they say
+// most about a failure, at most 30, each at most 400 characters. Past 30, the first line kept says how many
+// came before and from how many, and a longer line keeps its start and says it was cut.
+func FailureLines(lines []string) []string {
+	if len(lines) > linesBound {
+		kept := lines[len(lines)-(linesBound-1):]
+		marker := fmt.Sprintf("[the first %d lines cut, from %d]", len(lines)-len(kept), len(lines))
+		lines = append([]string{marker}, kept...)
 	}
-	kept := lines[len(lines)-(linesBound-1):]
-	marker := fmt.Sprintf("[the first %d lines cut, from %d]", len(lines)-len(kept), len(lines))
-	return append([]string{marker}, kept...)
+	bounded := make([]string, len(lines))
+	for index, line := range lines {
+		bounded[index] = shorten(line, textBound)
+	}
+	return bounded
 }
 
 // appendString writes a JSON string. Characters past ASCII are written as UTF-8, and the control
@@ -211,9 +224,10 @@ func appendString(buffer []byte, value string) []byte {
 	return append(buffer, '"')
 }
 
-// encodeObject writes one object's JSON text, its type first and then its fields in its table's order.
-func encodeObject(object Object) ([]byte, *finding) {
-	encoder := &encoder{}
+// encodeObject writes one object's JSON text, its type first and then its fields in its table's order, with
+// each of roots taken out of every free text.
+func encodeObject(object Object, roots []string) ([]byte, *finding) {
+	encoder := &encoder{roots: roots}
 	builder := encoder.object("")
 	builder.exact("type", string(object.Type()))
 	switch value := object.(type) {
@@ -295,7 +309,12 @@ func encodeObject(object Object) ([]byte, *finding) {
 		builder.optionalCount("line", value.Line)
 		builder.text("message", value.Message, messageBound)
 		if value.Lines != nil {
-			builder.texts("lines", shortenLines(value.Lines), textBound)
+			// The roots come out of each line before the lines are cut, so a cut never leaves half a root.
+			relative := make([]string, len(value.Lines))
+			for index, line := range value.Lines {
+				relative[index] = RelativeToRoots(line, encoder.roots...)
+			}
+			builder.texts("lines", FailureLines(relative), textBound)
 		}
 		builder.optionalText("rerun", value.Rerun, textBound)
 	case Artifact:
@@ -324,7 +343,7 @@ func encodeObject(object Object) ([]byte, *finding) {
 			fieldPath := joinPath(fields.path, eventField.Name)
 			switch fieldValue := eventField.Value.(type) {
 			case EventString:
-				fields.buffer = appendString(fields.buffer, shorten(string(fieldValue), textBound))
+				fields.buffer = appendString(fields.buffer, encoder.free(string(fieldValue), textBound))
 			case EventNumber:
 				fields.buffer = fields.appendNumber(fields.buffer, float64(fieldValue), fieldPath)
 			case EventBoolean:
@@ -342,6 +361,7 @@ func encodeObject(object Object) ([]byte, *finding) {
 			verb.objects("steps", len(declared.Steps), func(index int, step *objectBuilder) {
 				step.text("name", declared.Steps[index].Name, textBound)
 				step.exact("phase", string(declared.Steps[index].Phase))
+				step.optionalText("description", declared.Steps[index].Description, textBound)
 			})
 			verbs.nested(string(declared.Verb), verb)
 		}

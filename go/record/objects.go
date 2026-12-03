@@ -324,6 +324,9 @@ type DeclaredVerb struct {
 type DeclaredStep struct {
 	Name  string
 	Phase Phase
+	// Description says in words what the step checks or does, for --help and explain. Nil when the project
+	// gives none.
+	Description *string
 }
 
 // DeclaredMetric is one metric a project measures.

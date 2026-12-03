@@ -32,7 +32,7 @@ This repository is judged by a steward of its own, in command/steward/, built on
 
 ```
 go run ./command/steward verify      gofmt and no dashes, then go vet, the fixtures' drift and the names rule, then the race tests
-go run ./command/steward generate    write the conformance fixtures again, and fail on any that changed
+go run ./command/steward generate    write the conformance fixtures again, remove any no case writes, and fail on any change
 go run ./command/steward explain     what it checks and needs, or a record it wrote, in plain words
 ```
 

@@ -159,7 +159,7 @@ func conformanceCaseAgrees(t *testing.T, caseDirectory string) bool {
 	}
 	// The typed objects carry everything the text did: written again, each is the same JSON value.
 	for _, read := range result.Objects {
-		text, failed := encodeObject(read.Object)
+		text, failed := encodeObject(read.Object, nil)
 		if failed != nil {
 			t.Errorf("object %d doesn't encode again: %s", read.Number, failed.reason)
 			agrees = false

@@ -140,7 +140,11 @@ func decodeDeclaration(object *jsonValue) Declaration {
 		steps := member.value.member("steps")
 		declared := DeclaredVerb{Verb: Verb(member.key), Steps: make([]DeclaredStep, 0, len(steps.items))}
 		for _, step := range steps.items {
-			declared.Steps = append(declared.Steps, DeclaredStep{Name: step.member("name").text, Phase: Phase(step.member("phase").text)})
+			declared.Steps = append(declared.Steps, DeclaredStep{
+				Name:        step.member("name").text,
+				Phase:       Phase(step.member("phase").text),
+				Description: optionalText(step.member("description")),
+			})
 		}
 		declaration.Verbs = append(declaration.Verbs, declared)
 	}

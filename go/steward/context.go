@@ -233,6 +233,54 @@ func (stepContext *Context) Generated(path string, content []byte) error {
 	})
 }
 
+// RemoveGenerated removes a generated file the generators no longer make, path relative to the project's root
+// with forward slashes, when it is there, and records a Finding with rule Generated for it, as Generated does
+// for a file whose bytes changed: the tree was not what the generators leave, so generate fails once every
+// step has run. A directory the removal leaves empty is removed too, up to the project's root, so a generated
+// directory that no longer holds anything doesn't stay behind as one. A path that names nothing changes
+// nothing, and one that names a directory is refused: generate removes files one at a time, by name.
+func (stepContext *Context) RemoveGenerated(path string) error {
+	run := stepContext.run
+	if stepContext.isEnded() {
+		return ErrStepEnded
+	}
+	if run.verb != record.VerbGenerate {
+		return errors.New("steward: only generate removes generated files")
+	}
+	if !isRelativePath(path) {
+		return fmt.Errorf("steward: a generated file's path is relative to the project's root, with no empty, . or .. segment, and was given %q", path)
+	}
+	full := filepath.Join(stepContext.WorkingDirectory, filepath.FromSlash(path))
+	information, failure := os.Lstat(full)
+	switch {
+	case errors.Is(failure, fs.ErrNotExist):
+		return nil
+	case failure != nil:
+		return fmt.Errorf("steward: reading %s: %w", path, unwrapPath(failure))
+	case information.IsDir():
+		return fmt.Errorf("steward: %s is a directory, and generate removes files one at a time, by name", path)
+	}
+	if failure := os.Remove(full); failure != nil {
+		return fmt.Errorf("steward: removing %s: %w", path, unwrapPath(failure))
+	}
+	// os.Remove takes a directory only when it is empty, so the walk up stops at the first that still holds
+	// something, and never reaches past the project's root.
+	for directory := filepath.Dir(full); directory != stepContext.WorkingDirectory && strings.HasPrefix(directory, stepContext.WorkingDirectory+string(filepath.Separator)); directory = filepath.Dir(directory) {
+		if os.Remove(directory) != nil {
+			break
+		}
+	}
+	run.mutex.Lock()
+	run.generatedChanged = append(run.generatedChanged, path)
+	run.mutex.Unlock()
+	return stepContext.write(record.Finding{
+		Step:    stepContext.step.Name,
+		File:    path,
+		Rule:    "Generated",
+		Message: "no generator makes it any more, so it was removed: commit its removal",
+	})
+}
+
 // unwrapPath keeps a file error's cause and drops its path, which is the machine's own.
 func unwrapPath(failure error) error {
 	var pathError *fs.PathError

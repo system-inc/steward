@@ -65,6 +65,9 @@ type Step struct {
 	// Name is unique within the verb, since a record holds each step name once.
 	Name  string
 	Phase record.Phase
+	// Description says in a line what the step checks or does, for --help and explain's declaration. Empty
+	// says nothing, and the declaration leaves it out.
+	Description string
 	// Run does the step's work. Nil is Passed; Replayed(), Refuse(reason) and NotNow(reason) say the rest;
 	// any other error is Failed.
 	Run func(*Context) error
@@ -99,6 +102,9 @@ type Environment struct {
 	// Machine reads the machine the run is on, for the record's Machine object. Its zero value reads
 	// nothing, and the record then holds no Machine.
 	Machine MachineReader
+	// Tools runs the outside programs a step runs through Context.RunTool. Its zero value runs nothing, and a
+	// step that asks is refused, so a test's Environment never starts a real program unless it hands a fake.
+	Tools ToolRunner
 }
 
 // FromProcess reads the Environment of the running process. It is the only place this package reads the
@@ -129,6 +135,7 @@ func FromProcess() Environment {
 			ReadFile: os.ReadFile,
 			Cores:    runtime.NumCPU,
 		},
+		Tools: ToolRunner{Find: exec.LookPath, Run: runToolCommand},
 	}
 }
 

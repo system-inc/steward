@@ -22,7 +22,7 @@ func explainedProject() steward.Project {
 		Events:     []record.DeclaredEvent{{Name: "BlockBuilt", Fields: []record.DeclaredField{{Name: "block", Type: record.FieldString}}}},
 		Verify: &steward.Verb{Steps: []steward.Step{
 			step(&journal{}, "Tests", record.PhaseTest, nil),
-			step(&journal{}, "Compile", record.PhaseBuild, nil),
+			described(step(&journal{}, "Compile", record.PhaseBuild, nil), "builds every package"),
 			step(&journal{}, "Reader", record.PhaseTest, func(stepContext *steward.Context) error {
 				if failure := stepContext.Failure(record.Failure{
 					Test:    new("TestReader"),
@@ -41,6 +41,25 @@ func explainedProject() steward.Project {
 	}
 }
 
+// described is a step with its description.
+func described(step steward.Step, description string) steward.Step {
+	step.Description = description
+	return step
+}
+
+// TestHelpSaysTheSteps lists a verb's steps in the order they run under --help, each with its description, as
+// explain says them.
+func TestHelpSaysTheSteps(t *testing.T) {
+	t.Parallel()
+	result := runVerb(t, explainedProject(), setup{arguments: []string{"verify", "--help"}})
+	expectExit(t, result, 0)
+	for _, words := range []string{"Steps, in order:\n  Build      Compile  builds every package\n  Test       Tests\n  Test       Reader\n"} {
+		if !strings.Contains(result.stdout, words) {
+			t.Errorf("verify --help doesn't say %q:\n%s", words, result.stdout)
+		}
+	}
+}
+
 // TestExplainDeclaration writes Begin, the project's Declaration and End, and says the declaration in
 // plain words, its steps in the order they run.
 func TestExplainDeclaration(t *testing.T) {
@@ -52,7 +71,9 @@ func TestExplainDeclaration(t *testing.T) {
 	declaration := read.Objects[1].Object.(record.Declaration)
 	wantVerbs := []record.DeclaredVerb{
 		{Verb: record.VerbVerify, Steps: []record.DeclaredStep{
-			{Name: "Compile", Phase: record.PhaseBuild}, {Name: "Tests", Phase: record.PhaseTest}, {Name: "Reader", Phase: record.PhaseTest},
+			{Name: "Compile", Phase: record.PhaseBuild, Description: new("builds every package")},
+			{Name: "Tests", Phase: record.PhaseTest},
+			{Name: "Reader", Phase: record.PhaseTest},
 		}},
 		{Verb: record.VerbMeasure, Steps: []record.DeclaredStep{{Name: "Speed", Phase: record.PhaseMeasure}}},
 	}
@@ -64,7 +85,7 @@ func TestExplainDeclaration(t *testing.T) {
 		len(declaration.Metrics) != 1 || len(declaration.Events) != 1 {
 		t.Errorf("declared %+v", declaration)
 	}
-	for _, words := range []string{"example holds verify, measure, explain.", "verify runs, in order:", "Build      Compile", "go 1.27.4", "EXAMPLE_ROOT", "build, in s, lower is better", "BlockBuilt: block String"} {
+	for _, words := range []string{"example holds verify, measure, explain.", "verify runs, in order:", "Build      Compile  builds every package\n", "Test       Tests\n", "go 1.27.4", "EXAMPLE_ROOT", "build, in s, lower is better", "BlockBuilt: block String"} {
 		if !strings.Contains(result.stdout, words) {
 			t.Errorf("explain doesn't say %q:\n%s", words, result.stdout)
 		}

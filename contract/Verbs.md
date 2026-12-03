@@ -19,7 +19,7 @@ A steward knows its project and nothing about where it runs. A terminal, a conti
 Run with no arguments, a verb does its whole job. A project may add flags of its own to a verb (verify's quick tier, say), and none of them may be needed to do the whole job. Every verb takes:
 
 - `--record <destination>`: where the record goes. `Log` prints it framed on standard output (Record.md, On a log). A path writes it as plain JSON lines to that file, replacing it. With no `--record`, the record is printed framed when standard output isn't a terminal, and kept back when it is, so a runner always gets it and a person's terminal isn't filled with frames.
-- `--help`: what the verb does and every flag it takes, then exit 0, running nothing and writing no record. Given with no verb (`steward --help`), it says each verb the project holds, the same way.
+- `--help`: what the verb does, its steps in the order they run with each one's description (Record.md, Declaration), and every flag it takes, then exit 0, running nothing and writing no record. Given with no verb (`steward --help`), it says each verb the project holds, the same way.
 
 An argument the verb doesn't know, a verb the project doesn't hold, and a flag that takes a value given none (`--record` alone) are refused (exit 2), naming them, never ignored or defaulted. Beside `--help` they are refused the same way, since help that passed over an argument would tell a person it was taken.
 
@@ -101,11 +101,11 @@ Build, sign, package, publish. Its steps are `Build`, `Package` and `Publish`, a
 
 ### generate
 
-Rebuild everything derived from the project's sources, then fail on drift. Writes every generated file in place, prints a `Finding` (rule `Generated`) for each file whose bytes changed, and exits 1 if any did, 0 if none did. A drift fails no step, so every generator still runs and the tree is left whole; the run ends `Failed` on its findings alone. Run by hand, it fixes the tree and says what to commit. Run by a runner on a clean checkout, a drift fails the change.
+Rebuild everything derived from the project's sources, then fail on drift. Writes every generated file in place and removes every generated file the generators no longer make, prints a `Finding` (rule `Generated`) for each file whose bytes changed or that was removed, and exits 1 if any did, 0 if none did. A stale generated file left in place would read as one the generators still make, so it counts as drift like a changed one. A drift fails no step, so every generator still runs and the tree is left whole; the run ends `Failed` on its findings alone. Run by hand, it fixes the tree and says what to commit. Run by a runner on a clean checkout, a drift fails the change.
 
 ### explain
 
-What does this project check, and what does it need? With no argument, prints the project's declaration: the verbs it holds, each verb's steps with their phases, the toolchains and versions it needs, the inputs it reads, the metrics it measures and the events it declares. Its record holds one `Declaration` object (Record.md), right after `Begin`. The declaration is for people and for `explain`: a runner that checks a candidate's events takes their declaration from its own trusted description of the job, never from the candidate's steward.
+What does this project check, and what does it need? With no argument, prints the project's declaration: the verbs it holds, each verb's steps with their phases and descriptions, the toolchains and versions it needs, the inputs it reads, the metrics it measures and the events it declares. Its record holds one `Declaration` object (Record.md), right after `Begin`. The declaration is for people and for `explain`: a runner that checks a candidate's events takes their declaration from its own trusted description of the job, never from the candidate's steward.
 
 With a record as its argument (a file, or a log holding frames), it reads the record by this contract and says it in plain words: what ran, what failed and why, what was measured, and the command that reruns each failure locally where the record names one. It exits 0 when the record reads whole and 2 when it doesn't, saying why.
 

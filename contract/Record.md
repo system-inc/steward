@@ -183,7 +183,7 @@ What the project checks and needs, for people and for `explain`. The second obje
 
 | field | value |
 |---|---|
-| `verbs` | object whose keys are from `Verify`, `Measure`, `Release` and `Generate` (another is `ValueNotInSet` at `verbs.<key>`), each to `{steps: [{name: text, phase}]}`, its steps in order. A verb the project doesn't hold is absent. |
+| `verbs` | object whose keys are from `Verify`, `Measure`, `Release` and `Generate` (another is `ValueNotInSet` at `verbs.<key>`), each to `{steps: [{name: text, phase, description?: text}]}`, its steps in order, each with what it checks or does in words when the project says. A verb the project doesn't hold is absent. |
 | `toolchains` | object of text to text: each toolchain it needs and the version |
 | `inputs` | array of text: each variable it reads. First the `STEWARD_*` ones it reads, in the order Verbs.md's Inputs table lists them, then the project's own, in the project's order. |
 | `metrics` | array of `{name: text, unit: text, better}` |

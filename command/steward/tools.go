@@ -4,62 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
-
-	"github.com/system-inc/steward/go/steward"
 )
-
-// toolResult is what one run of an outside tool left.
-type toolResult struct {
-	standardOutput []byte
-	// errorLines are the lines the tool wrote on standard error, with the project's root taken out of them.
-	errorLines []string
-	seconds    float64
-	// failed is true when the tool ran and exited with a code other than 0.
-	failed bool
-}
-
-// runTool runs an outside tool in directory, an absolute path, passing what it says on standard error on to
-// the step's own so a person reading the log sees why. A steward judges the real tree with the real tools,
-// unlike the library's hermetic tests. A tool that isn't on the path refuses the run rather than failing it,
-// since nothing was judged. Only a tool that couldn't be started, or a deadline, answers an error.
-func runTool(stepContext *steward.Context, directory string, name string, arguments ...string) (toolResult, error) {
-	if _, failure := exec.LookPath(name); failure != nil {
-		return toolResult{}, steward.Refuse(fmt.Sprintf("%s isn't on the path, and this steward needs it", name))
-	}
-	var standardOutput bytes.Buffer
-	var standardError bytes.Buffer
-	command := exec.CommandContext(stepContext, name, arguments...)
-	command.Dir = directory
-	command.Stdout = &standardOutput
-	command.Stderr = io.MultiWriter(stepContext.StandardError, &standardError)
-	began := time.Now()
-	failure := command.Run()
-	result := toolResult{
-		standardOutput: standardOutput.Bytes(),
-		errorLines:     linesOf(withoutRoot(standardError.String(), stepContext.WorkingDirectory)),
-		seconds:        time.Since(began).Seconds(),
-	}
-	if stepContext.Err() != nil {
-		return result, stepContext.Err()
-	}
-	var exitError *exec.ExitError
-	if errors.As(failure, &exitError) {
-		result.failed = true
-		return result, nil
-	}
-	if failure != nil {
-		return result, fmt.Errorf("%s couldn't be run: %v", name, failure)
-	}
-	return result, nil
-}
 
 // goModules are the directories holding a go.mod, relative to the project's root with forward slashes, in
 // lexical order. They are found rather than listed, so a module added later is judged without anyone
@@ -83,7 +33,7 @@ func goModules(root string) ([]string, error) {
 		return nil
 	})
 	if failure != nil {
-		return nil, fmt.Errorf("the project's modules couldn't be listed: %v", withoutRoot(failure.Error(), root))
+		return nil, fmt.Errorf("the project's modules couldn't be listed: %v", failure)
 	}
 	if len(modules) == 0 {
 		return nil, errors.New("no go.mod was found under the project's root, so there is nothing to judge")
@@ -114,7 +64,7 @@ func projectFiles(root string) ([]string, error) {
 		return nil
 	})
 	if failure != nil {
-		return nil, fmt.Errorf("the project's files couldn't be listed: %v", withoutRoot(failure.Error(), root))
+		return nil, fmt.Errorf("the project's files couldn't be listed: %v", failure)
 	}
 	return files, nil
 }
@@ -141,13 +91,6 @@ func matchLines(content []byte, pattern *regexp.Regexp) []lineMatch {
 		})
 	}
 	return matches
-}
-
-// withoutRoot takes the project's root out of text a tool printed, since every text a steward prints holds
-// paths relative to the root, never the machine's own.
-func withoutRoot(text string, root string) string {
-	text = strings.ReplaceAll(text, root+string(filepath.Separator), "")
-	return strings.ReplaceAll(text, root, ".")
 }
 
 // linesOf splits text into its lines, without the empty one a final newline leaves.

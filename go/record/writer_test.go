@@ -132,7 +132,10 @@ func explainRecord() []Object {
 		Begin{Verb: VerbExplain, Project: "example", Commit: new(exampleCommit)},
 		Declaration{
 			Verbs: []DeclaredVerb{
-				{Verb: VerbVerify, Steps: []DeclaredStep{{Name: "Build", Phase: PhaseBuild}, {Name: "Tests", Phase: PhaseTest}}},
+				{Verb: VerbVerify, Steps: []DeclaredStep{
+					{Name: "Build", Phase: PhaseBuild, Description: new("compile every package")},
+					{Name: "Tests", Phase: PhaseTest},
+				}},
 				{Verb: VerbMeasure, Steps: []DeclaredStep{{Name: "Speed", Phase: PhaseMeasure}}},
 			},
 			Toolchains: map[string]string{"go": "1.27.4"},
@@ -295,6 +298,94 @@ func TestWriterShortensTextAtItsBounds(t *testing.T) {
 			expectCut(t, "last line", failure.Lines[29], 400, 500)
 			expectCut(t, "event text", string(read[5].(Event).Fields[0].Value.(EventString)), 400, 401)
 		})
+	}
+}
+
+// TestWriterTakesOutTheRoot writes every free text with the roots it was handed taken out, a path under a
+// root relative to it and the root alone as `.`, before the text is cut to its bound, and leaves a field held
+// to a grammar as it was given.
+func TestWriterTakesOutTheRoot(t *testing.T) {
+	t.Parallel()
+	const root = "/work/project"
+	const resolved = "/private/work/project"
+	lines := make([]string, 40)
+	for index := range lines {
+		lines[index] = root + "/reader/frames.go:" + strconv.Itoa(index+1) + ": misread"
+	}
+	// A line whose root would straddle the 400th character is taken out first, so the cut never halves it.
+	lines[39] = strings.Repeat("x", 380) + " " + root + "/reader/frames.go"
+	objects := []Object{
+		Begin{Verb: VerbVerify, Project: "example"},
+		StepStarted{Name: "Tests", Phase: PhaseTest},
+		UnitEnded{Step: "Tests", Name: root + "/reader", Outcome: StepPassed, Seconds: 1, Why: new("its files under " + resolved + "/reader changed")},
+		Finding{Step: "Tests", File: "reader/frames.go", Rule: "Vet", Message: "see " + root + "/reader/frames.go, and " + root + "."},
+		Failure{Step: "Tests", Where: new(root), File: new("reader/frames.go"), Message: "in " + root + "-old and /elsewhere" + root + ", not ours", Lines: lines, Rerun: new("cd " + root + " && go test ./reader")},
+		Event{Name: "Said", Fields: []EventField{{Name: "text", Value: EventString(resolved + "/out.txt")}}},
+		StepEnded{Name: "Tests", Phase: PhaseTest, Outcome: StepFailed, Seconds: 1},
+		End{Outcome: OutcomeFailed, Seconds: 2},
+	}
+	for _, recordForm := range forms {
+		t.Run(recordForm.name, func(t *testing.T) {
+			t.Parallel()
+			var output bytes.Buffer
+			writer := recordForm.newWriter(&output)
+			writer.SetRoots(root, resolved)
+			for index, object := range objects {
+				if failure := writer.Write(object); failure != nil {
+					t.Fatalf("writing object %d: %v", index+1, failure)
+				}
+			}
+			if failure := writer.Close(); failure != nil {
+				t.Fatal(failure)
+			}
+			read := typedObjects(readRecord(t, recordForm, output.Bytes(), 1))
+			unit := read[2].(UnitEnded)
+			finding := read[3].(Finding)
+			failure := read[4].(Failure)
+			checks := []struct{ name, got, want string }{
+				{name: "unit name", got: unit.Name, want: "reader"},
+				{name: "why", got: *unit.Why, want: "its files under reader changed"},
+				{name: "finding file", got: finding.File, want: "reader/frames.go"},
+				{name: "finding message", got: finding.Message, want: "see reader/frames.go, and .."},
+				{name: "where", got: *failure.Where, want: "."},
+				{name: "message", got: failure.Message, want: "in " + root + "-old and /elsewhere" + root + ", not ours"},
+				{name: "line 30", got: failure.Lines[28], want: "reader/frames.go:39: misread"},
+				{name: "last line", got: failure.Lines[29], want: strings.Repeat("x", 380) + " reader/frames.go"},
+				{name: "rerun", got: *failure.Rerun, want: "cd . && go test ./reader"},
+				{name: "event text", got: string(read[5].(Event).Fields[0].Value.(EventString)), want: "out.txt"},
+			}
+			for _, check := range checks {
+				if check.got != check.want {
+					t.Errorf("%s is %q, want %q", check.name, check.got, check.want)
+				}
+			}
+			// A file's text is the objects themselves, so no path under the root may be left anywhere in it.
+			if recordForm.name == "File" && strings.Contains(output.String(), root+"/") {
+				t.Errorf("the record still holds a path under the root:\n%s", output.String())
+			}
+		})
+	}
+}
+
+// TestRelativeToRoots takes a root out only where it stands as a whole path.
+func TestRelativeToRoots(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ text, root, want string }{
+		{text: "/work/project/a/b.go:3: x", root: "/work/project", want: "a/b.go:3: x"},
+		{text: "cd /work/project", root: "/work/project", want: "cd ."},
+		{text: "cd /work/project/", root: "/work/project/", want: "cd "},
+		{text: "\"/work/project\" is the root", root: "/work/project", want: "\".\" is the root"},
+		{text: "/work/project.old/a and /work/project-old/a", root: "/work/project", want: "/work/project.old/a and /work/project-old/a"},
+		{text: "/mirror/work/project/a", root: "/work/project", want: "/mirror/work/project/a"},
+		{text: "no root here", root: "/work/project", want: "no root here"},
+		{text: "/a/b", root: "/", want: "/a/b"},
+		{text: "/a/b", root: "", want: "/a/b"},
+		{text: `C:\work\project\a.go`, root: `C:\work\project`, want: "a.go"},
+	}
+	for _, given := range cases {
+		if got := RelativeToRoots(given.text, given.root); got != given.want {
+			t.Errorf("RelativeToRoots(%q, %q) is %q, want %q", given.text, given.root, got, given.want)
+		}
 	}
 }
 

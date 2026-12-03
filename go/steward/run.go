@@ -54,6 +54,8 @@ type verbRun struct {
 	held        *Verb
 	inputs      Inputs
 	started     time.Time
+	// roots are the project's root as the machine spells it, taken out of every text the run writes or says.
+	roots []string
 
 	// mutex guards what steps hand back from their own goroutines.
 	mutex            sync.Mutex
@@ -114,6 +116,10 @@ func Run(project Project, arguments []string, environment Environment) int {
 	if failure != nil {
 		return refuse(failure)
 	}
+	roots := rootsOf(environment.WorkingDirectory)
+	// The writer is the one place every text a record holds passes through, whichever code built it, so the
+	// project's root comes out there: a step's own Failure as surely as an error the skeleton words.
+	writer.SetRoots(roots...)
 
 	run := &verbRun{
 		project:     project,
@@ -124,6 +130,7 @@ func Run(project Project, arguments []string, environment Environment) int {
 		verb:        parsed.verb,
 		held:        parsed.held,
 		started:     environment.Now(),
+		roots:       roots,
 	}
 	outcome := run.execute()
 	if outcome == record.OutcomePassed && run.recordFailure != nil {
@@ -150,6 +157,22 @@ func Run(project Project, arguments []string, environment Environment) int {
 		outcome = record.OutcomeFailed
 	}
 	return exitCodes[outcome]
+}
+
+// rootsOf is the project's root as the machine may spell it in a tool's words: as it was handed, and as the
+// path its links resolve to, such as macOS's /private/var for /var, when that differs.
+func rootsOf(root string) []string {
+	roots := []string{root}
+	if resolved, failure := filepath.EvalSymlinks(root); failure == nil && resolved != root {
+		roots = append(roots, resolved)
+	}
+	return roots
+}
+
+// relative is text a step built, readied for a person's terminal: the project's root taken out, as the
+// record's writer takes it out, and every control character shown rather than obeyed.
+func (run *verbRun) relative(text string) string {
+	return plain(record.RelativeToRoots(text, run.roots...))
 }
 
 // openRecord opens the record's destination: framed on standard output for Log, or when none is named and
@@ -345,12 +368,12 @@ func (run *verbRun) runStep(verbContext context.Context, step Step) record.Outco
 	case errors.As(failure, &refused):
 		// A refusal judged nothing, so the step is Skipped rather than Failed, and the run is Refused.
 		run.endStep(step, record.StepSkipped, seconds, "refused")
-		fmt.Fprintf(run.environment.StandardError, "steward %s: refused by %s: %s\n", run.invocation.word, plain(step.Name), refused.reason)
+		fmt.Fprintf(run.environment.StandardError, "steward %s: refused by %s: %s\n", run.invocation.word, plain(step.Name), run.relative(refused.reason))
 		run.because(fmt.Sprintf("refused by %s: %s", step.Name, refused.reason))
 		return record.OutcomeRefused
 	case errors.As(failure, &held):
 		run.endStep(step, record.StepSkipped, seconds, "not now")
-		fmt.Fprintf(run.environment.StandardError, "steward %s: not now, said %s: %s\n", run.invocation.word, plain(step.Name), held.reason)
+		fmt.Fprintf(run.environment.StandardError, "steward %s: not now, said %s: %s\n", run.invocation.word, plain(step.Name), run.relative(held.reason))
 		run.because(fmt.Sprintf("not now, said %s: %s", step.Name, held.reason))
 		return record.OutcomeNotNow
 	case stepRecordedFailure:
@@ -363,7 +386,8 @@ func (run *verbRun) runStep(verbContext context.Context, step Step) record.Outco
 		run.endStep(step, record.StepReplayed, seconds, "")
 		return record.OutcomePassed
 	}
-	message := withoutRoot(failure.Error(), run.environment.WorkingDirectory)
+	// The writer takes the project's root out of the message, as it does of every text.
+	message := failure.Error()
 	if strings.TrimSpace(message) == "" {
 		message = "the step failed and gave no reason"
 	}
@@ -381,9 +405,9 @@ func (run *verbRun) writeFailure(step Step, message string) {
 // tellFailure says a Failure on standard error too, since a person's terminal keeps the record back and
 // would otherwise show a failed step with no reason.
 func (run *verbRun) tellFailure(failure record.Failure) {
-	fmt.Fprintf(run.environment.StandardError, "steward %s: %s failed: %s\n", run.invocation.word, plain(failure.Step), plain(failure.Message))
+	fmt.Fprintf(run.environment.StandardError, "steward %s: %s failed: %s\n", run.invocation.word, plain(failure.Step), run.relative(failure.Message))
 	if failure.Rerun != nil {
-		fmt.Fprintf(run.environment.StandardError, "  rerun it alone: %s\n", plain(*failure.Rerun))
+		fmt.Fprintf(run.environment.StandardError, "  rerun it alone: %s\n", run.relative(*failure.Rerun))
 	}
 }
 

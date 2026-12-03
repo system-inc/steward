@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// verbsDirectory is where the verb cases live, relative to this program's own directory.
-const verbsDirectory = "../verbs"
+// verbsDirectory is where the verb cases live, under the output directory.
+const verbsDirectory = "verbs"
 
 // anyText in an expected answer matches any text that isn't empty. A case uses it only for wording the contract
 // leaves to the implementation: an End's reason, a generated file's Finding message, or a Failure the
@@ -64,9 +64,11 @@ type scriptedFlag struct {
 
 // scriptedStep does its actions in order. The first action that answers an error ends the step with it.
 type scriptedStep struct {
-	Name  string   `json:"name"`
-	Phase string   `json:"phase"`
-	Does  []action `json:"does"`
+	Name  string `json:"name"`
+	Phase string `json:"phase"`
+	// Description says what the step does, for the declaration; absent when the step gives none.
+	Description string   `json:"description,omitempty"`
+	Does        []action `json:"does"`
 }
 
 // action is one thing a scripted step does: an object of one key, the action's name, holding its fields.
@@ -201,6 +203,11 @@ func landing(tree string, message string) action {
 
 func generated(path string, content string) action {
 	return action{"Generated": map[string]any{"path": path, "content": content}}
+}
+
+// removingGenerated removes a generated file no generator makes any more, when it is there.
+func removingGenerated(path string) action {
+	return action{"RemoveGenerated": map[string]any{"path": path}}
 }
 
 // expectingBaseline answers an error unless the step was handed value as its baseline, compared as JSON values;

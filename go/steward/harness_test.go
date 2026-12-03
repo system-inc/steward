@@ -17,12 +17,14 @@ import (
 const exampleCommit = "0123456789abcdef0123456789abcdef01234567"
 
 // setup is how one test runs a verb: its arguments, the variables a runner hands it, whether standard
-// output is a terminal, and the project's root, a fresh temporary directory when empty.
+// output is a terminal, the project's root, a fresh temporary directory when empty, and the fake that runs
+// its outside tools, none when zero.
 type setup struct {
 	arguments []string
 	variables map[string]string
 	terminal  bool
 	directory string
+	tools     steward.ToolRunner
 }
 
 // ran is what one run left: its exit code, both streams, and its root.
@@ -59,6 +61,7 @@ func runVerb(t *testing.T, project steward.Project, given setup) ran {
 		WorkingDirectory:         given.directory,
 		StandardOutputIsTerminal: given.terminal,
 		Now:                      fakeClock(),
+		Tools:                    given.tools,
 	})
 	return ran{exit: exit, stdout: stdout.String(), stderr: stderr.String(), directory: given.directory}
 }

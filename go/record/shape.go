@@ -255,6 +255,7 @@ var objectShapes = map[ObjectType]*kind{
 			shapeKind(field{name: "steps", kind: arrayKind(shapeKind(
 				field{name: "name", kind: plainText},
 				field{name: "phase", kind: phaseKind},
+				field{name: "description", kind: plainText, presence: optional},
 			), 0)}),
 			0,
 		)},

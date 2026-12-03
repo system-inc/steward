@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"sync"
 )
@@ -21,6 +22,8 @@ type Writer struct {
 	framed bool
 	state  *recordState
 	closed bool
+	// roots are taken out of every free text written, so no path on the machine reaches the record.
+	roots []string
 	// broken is the destination's failure. Once an object was half written the record can't read whole,
 	// so every later call answers it.
 	broken error
@@ -34,6 +37,16 @@ func NewLogWriter(destination io.Writer) *Writer {
 // NewFileWriter writes a record as plain JSON lines, one object a line, as `--record <path>` asks.
 func NewFileWriter(destination io.Writer) *Writer {
 	return &Writer{destination: destination, state: newRecordState(nil)}
+}
+
+// SetRoots has the writer take each of roots out of every free text it writes from here on, as
+// RelativeToRoots does: the project's root, and any other spelling of it such as the path its links resolve
+// to. A path under a root reads relative to it, as contract/Record.md's Text asks of every text, whichever
+// code built the text. Fields held to a grammar, such as a Finding's file, are written as given.
+func (writer *Writer) SetRoots(roots ...string) {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	writer.roots = slices.Clone(roots)
 }
 
 // ErrWriterClosed is answered by a writer asked to write after Close, since the record already ended.
@@ -55,7 +68,7 @@ func (writer *Writer) Write(object Object) error {
 		return errors.New("record: a nil object can't be written")
 	}
 	number := writer.state.objectCount + 1
-	text, failed := encodeObject(object)
+	text, failed := encodeObject(object, writer.roots)
 	if failed != nil {
 		return writer.refusal(failed, number)
 	}

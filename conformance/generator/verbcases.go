@@ -89,6 +89,11 @@ var generatingProject = holding("generate", verbOf(
 	stepOf("Index", "Build", generated("index.txt", "new index\n")),
 ))
 
+// pruningProject holds generate: one step writing a generated file and removing one no generator makes any more.
+var pruningProject = holding("generate", verbOf(
+	stepOf("Tables", "Build", generated("steady.txt", "steady\n"), removingGenerated("retired/table.txt")),
+))
+
 // generatedTree is the tree generatingProject leaves, and staleTree one it changes two files of.
 var (
 	generatedTree = map[string]string{"steady.txt": "steady\n", "generated/table.txt": "new table\n", "index.txt": "new index\n"}
@@ -460,6 +465,36 @@ func verbCases() []verbCase {
 		},
 	})
 
+	add(verbCase{
+		name:        "GenerateRemovesAStaleFile",
+		description: "generate removes a generated file no generator makes any more, records a Generated Finding for it as for a changed file, fails no step, and ends Failed on its findings, exit 1.",
+		project:     pruningProject, arguments: []string{"generate"},
+		files: map[string]string{"steady.txt": "steady\n", "retired/table.txt": "old table\n"},
+		expected: verbExpected{
+			Exit: 1,
+			Record: recordOf("Failed",
+				beginOf("Generate"),
+				startedOf("Tables", "Build"),
+				`{"type":"Finding","step":"Tables","file":"retired/table.txt","rule":"Generated","message":"`+anyText+`"}`,
+				endedOf("Tables", "Build", "Passed"),
+				endOf("Failed"),
+			),
+			Files: map[string]string{"steady.txt": "steady\n"}, FramesOnStandardOutput: true,
+		},
+	})
+	add(verbCase{
+		name: "GeneratePassesWithNothingStale", description: "generate asked to remove a generated file that is already gone changes nothing, finds nothing and passes.",
+		project: pruningProject, arguments: []string{"generate"},
+		files: map[string]string{"steady.txt": "steady\n"},
+		expected: verbExpected{
+			Exit: 0,
+			Record: recordOf("Passed",
+				beginOf("Generate"), startedOf("Tables", "Build"), endedOf("Tables", "Build", "Passed"), endOf("Passed"),
+			),
+			Files: map[string]string{"steady.txt": "steady\n"}, FramesOnStandardOutput: true,
+		},
+	})
+
 	// release.
 	add(verbCase{
 		name:        "ReleasesWithoutPublishingOnADryRun",
@@ -528,6 +563,20 @@ func verbCases() []verbCase {
 		expected: ranFramed(0, "Passed",
 			beginOf("Explain"),
 			`{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Format","phase":"Preflight"},{"name":"Compile","phase":"Build"},{"name":"Tests","phase":"Test"},{"name":"Speed","phase":"Measure"}]},"Measure":{"steps":[{"name":"Quiet","phase":"Preflight"},{"name":"Speed","phase":"Measure"}]}},"toolchains":{"go":"1.27.4"},"inputs":[`+stewardInputs+`,"EXAMPLE_ROOT"],"metrics":[{"name":"warm root","unit":"s","better":"Lower"}],"events":{"BlockBuilt":{"block":"String","units":"Number","vouched":"Boolean"}}}`,
+			endOf("Passed"),
+		),
+	})
+	describedProject := holding("verify", verbOf(
+		scriptedStep{Name: "Tests", Phase: "Test", Description: "runs every test with the race detector", Does: []action{}},
+		stepOf("Format", "Preflight"),
+	))
+	add(verbCase{
+		name:        "ExplainsStepDescriptions",
+		description: "explain's Declaration gives each step the description the project wrote for it, and leaves it out of a step given none.",
+		project:     describedProject, arguments: []string{"explain"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Explain"),
+			`{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Format","phase":"Preflight"},{"name":"Tests","phase":"Test","description":"runs every test with the race detector"}]}},"toolchains":{},"inputs":[`+stewardInputs+`],"metrics":[],"events":{}}`,
 			endOf("Passed"),
 		),
 	})

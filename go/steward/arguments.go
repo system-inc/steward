@@ -275,6 +275,19 @@ func writeHelp(destination io.Writer, project Project, parsed invocation) {
 			fmt.Fprintf(destination, "\nWith no record, says what this project checks and needs. With a record, a file or a log holding\nframes, says in plain words what ran, what failed and why, and what was measured.\n")
 		}
 	}
+	// The steps are said as explain's declaration holds them, in the order they run, so help and explain
+	// never tell a person two different things.
+	for _, declared := range declarationOf(project).Verbs {
+		if declared.Verb != parsed.verb {
+			continue
+		}
+		var steps strings.Builder
+		describeSteps(&steps, declared.Steps)
+		fmt.Fprintf(destination, "\nSteps, in order:\n%s", steps.String())
+		if len(declared.Steps) == 0 {
+			fmt.Fprintf(destination, "  none\n")
+		}
+	}
 	fmt.Fprintf(destination, "\nFlags:\n")
 	lines := [][2]string{{"--record <destination>", "where the record goes: Log prints it framed on standard output, a path writes\n" + strings.Repeat(" ", 30) + "it to that file; with none, framed when standard output isn't a terminal"}}
 	for _, flag := range verbFlags(parsed.verb, parsed.held) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/system-inc/steward/go/record"
 )
@@ -32,7 +33,11 @@ func declarationOf(project Project) record.Declaration {
 		})
 		declared := record.DeclaredVerb{Verb: known.verb, Steps: []record.DeclaredStep{}}
 		for _, step := range steps {
-			declared.Steps = append(declared.Steps, record.DeclaredStep{Name: step.Name, Phase: step.Phase})
+			declaredStep := record.DeclaredStep{Name: step.Name, Phase: step.Phase}
+			if step.Description != "" {
+				declaredStep.Description = new(step.Description)
+			}
+			declared.Steps = append(declared.Steps, declaredStep)
 		}
 		declaration.Verbs = append(declaration.Verbs, declared)
 	}
@@ -71,9 +76,7 @@ func describeDeclaration(words *strings.Builder, project string, declaration rec
 		if len(declared.Steps) == 0 {
 			fmt.Fprintf(words, "  no steps\n")
 		}
-		for _, step := range declared.Steps {
-			fmt.Fprintf(words, "  %-10s %s\n", step.Phase, plain(step.Name))
-		}
+		describeSteps(words, declared.Steps)
 	}
 	fmt.Fprintf(words, "\nToolchains it needs:\n")
 	if len(declaration.Toolchains) == 0 {
@@ -103,6 +106,22 @@ func describeDeclaration(words *strings.Builder, project string, declaration rec
 			fields = append(fields, plain(declaredField.Name)+" "+string(declaredField.Type))
 		}
 		fmt.Fprintf(words, "  %s: %s\n", plain(event.Name), strings.Join(fields, ", "))
+	}
+}
+
+// describeSteps says each step in the order it runs, its phase, its name and, where the project gives one,
+// what it does, the descriptions lined up after the longest name.
+func describeSteps(words *strings.Builder, steps []record.DeclaredStep) {
+	nameWidth := 0
+	for _, step := range steps {
+		nameWidth = max(nameWidth, utf8.RuneCountInString(plain(step.Name)))
+	}
+	for _, step := range steps {
+		if step.Description == nil {
+			fmt.Fprintf(words, "  %-10s %s\n", step.Phase, plain(step.Name))
+			continue
+		}
+		fmt.Fprintf(words, "  %-10s %-*s  %s\n", step.Phase, nameWidth, plain(step.Name), plain(*step.Description))
 	}
 }
 

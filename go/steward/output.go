@@ -68,13 +68,3 @@ func plain(text string) string {
 	}
 	return builder.String()
 }
-
-// withoutRoot rewrites the project's root, an absolute path on this machine, out of text the skeleton
-// puts in a record, so a failure's words hold paths relative to the root as the contract asks.
-func withoutRoot(text string, root string) string {
-	if root == "" || root == "/" {
-		return text
-	}
-	text = strings.ReplaceAll(text, root+"/", "")
-	return strings.ReplaceAll(text, root, ".")
-}

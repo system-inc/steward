@@ -125,9 +125,10 @@ type scriptedVerb struct {
 }
 
 type scriptedStep struct {
-	Name  string                       `json:"name"`
-	Phase record.Phase                 `json:"phase"`
-	Does  []map[string]json.RawMessage `json:"does"`
+	Name        string                       `json:"name"`
+	Phase       record.Phase                 `json:"phase"`
+	Description string                       `json:"description"`
+	Does        []map[string]json.RawMessage `json:"does"`
 }
 
 // verbExpected is what a case's expected.json holds. Record and Files are kept as JSON values, compared after
@@ -259,7 +260,7 @@ func buildProject(script scriptedProject) (steward.Project, error) {
 			if failure != nil {
 				return steward.Project{}, fmt.Errorf("%s step %s: %w", word, scriptedStep.Name, failure)
 			}
-			verb.Steps = append(verb.Steps, steward.Step{Name: scriptedStep.Name, Phase: scriptedStep.Phase, Run: func(stepContext *steward.Context) error {
+			verb.Steps = append(verb.Steps, steward.Step{Name: scriptedStep.Name, Phase: scriptedStep.Phase, Description: scriptedStep.Description, Run: func(stepContext *steward.Context) error {
 				for _, action := range actions {
 					if failure := action(stepContext); failure != nil {
 						return failure
@@ -449,6 +450,11 @@ func buildAction(name string, fields json.RawMessage) (stepAction, error) {
 		return func(stepContext *steward.Context) error {
 			return stepContext.Generated(given.Path, []byte(given.Content))
 		}, decodeFields(fields, &given)
+	case "RemoveGenerated":
+		var given struct {
+			Path string `json:"path"`
+		}
+		return func(stepContext *steward.Context) error { return stepContext.RemoveGenerated(given.Path) }, decodeFields(fields, &given)
 	case "ExpectBaseline":
 		var given struct {
 			Value json.RawMessage `json:"value"`

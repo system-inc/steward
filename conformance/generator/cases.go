@@ -532,6 +532,18 @@ func recordCases() []testCase {
 	})
 	objectRefusal("RefusesAnEndThatJudgedNothingWithoutAReason", "A TimedOut End with no reason.", 6, `{"type":"End","outcome":"TimedOut","seconds":90}`, "FieldMissing", "reason")
 	objectRefusal("RefusesAReasonOnAnEndThatJudged", "A Passed End has its record to speak for it, and no reason.", 6, `{"type":"End","outcome":"Passed","seconds":830.1,"reason":"all good"}`, "FieldUnknown", "reason")
+	// A step's description, for --help and explain.
+	describedDeclaration := `{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Build","phase":"Build","description":"compiles every package"},{"name":"Tests","phase":"Test"}]}},"toolchains":{},"inputs":[],"metrics":[],"events":{}}`
+	described := []string{beginExplain, describedDeclaration, endExplainPassed}
+	add(testCase{
+		name: "ReadsStepDescriptions", description: "A Declaration's steps may each say in words what they do, and a step may say nothing.",
+		lines: framedLog(described), exit: exitCode(0), expected: read("Passed", described),
+	})
+	add(testCase{
+		name: "RefusesAStepDescriptionPastItsBound", description: "A step's description is text, at most 400 characters.",
+		lines: framedLog([]string{beginExplain, strings.Replace(describedDeclaration, "compiles every package", strings.Repeat("d", 401), 1), endExplainPassed}), exit: exitCode(0),
+		expected: refusedAtObject("FieldPastBound", 2, "verbs.Verify.steps.0.description"),
+	})
 	objectRefusal("RefusesAReasonBeforeTheSecondsItFollows", "reason is checked right after outcome, so a missing reason is met before missing seconds.", 6, `{"type":"End","outcome":"NotNow"}`, "FieldMissing", "reason")
 	return cases
 }

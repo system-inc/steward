@@ -6,6 +6,9 @@
 //	go run . -write   writes every case under ../record and ../verbs
 //	go run .          reads every case under ../record and ../verbs and fails on any byte that differs, or any case
 //	                  missing or extra
+//
+// -output <directory> names the directory holding record and verbs in place of `..`, the conformance directory
+// beside this program, so a steward can write every case into a scratch directory and compare them itself.
 package main
 
 import (
@@ -22,8 +25,12 @@ import (
 	"strings"
 )
 
-// recordDirectory is where the record cases live, relative to this program's own directory.
-const recordDirectory = "../record"
+// The directories the cases live in, under the output directory, which is this program's own `..` unless
+// -output names another.
+const (
+	defaultOutput   = ".."
+	recordDirectory = "record"
+)
 
 // framePrefix and endPrefix open a frame line and the end line (contract/Record.md, On a log: frames).
 const (
@@ -203,8 +210,19 @@ func indentedJson(value any) ([]byte, error) {
 
 func main() {
 	write := flag.Bool("write", false, "write every case rather than check them")
+	output := flag.String("output", defaultOutput, "the `directory` holding record and verbs, read from where this program runs")
 	flag.Parse()
-	if checkError := run(*write); checkError != nil {
+	// The program writes into one directory and reads nothing else, so an argument beside its flags is a
+	// mistake to say, never one to pass over.
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "generator: %q isn't a flag this program takes\n", flag.Arg(0))
+		os.Exit(2)
+	}
+	if *output == "" {
+		fmt.Fprintln(os.Stderr, "generator: -output names no directory")
+		os.Exit(2)
+	}
+	if checkError := run(*output, *write); checkError != nil {
 		fmt.Fprintln(os.Stderr, "generator:", checkError)
 		os.Exit(1)
 	}
@@ -216,8 +234,8 @@ type renderedCase struct {
 	files map[string][]byte
 }
 
-// run writes or checks every case of both suites, and returns what differed.
-func run(write bool) error {
+// run writes or checks every case of both suites under output, and returns what differed.
+func run(output string, write bool) error {
 	var rendered []renderedCase
 	for _, testCase := range recordCases() {
 		files, renderError := render(testCase)
@@ -226,7 +244,7 @@ func run(write bool) error {
 		}
 		rendered = append(rendered, renderedCase{name: testCase.name, files: files})
 	}
-	drifted, recordError := writeOrCheck(recordDirectory, rendered, write)
+	drifted, recordError := writeOrCheck(filepath.Join(output, recordDirectory), rendered, write)
 	if recordError != nil {
 		return recordError
 	}
@@ -239,7 +257,7 @@ func run(write bool) error {
 		}
 		rendered = append(rendered, renderedCase{name: testCase.name, files: files})
 	}
-	verbsDrifted, verbsError := writeOrCheck(verbsDirectory, rendered, write)
+	verbsDrifted, verbsError := writeOrCheck(filepath.Join(output, verbsDirectory), rendered, write)
 	if verbsError != nil {
 		return verbsError
 	}

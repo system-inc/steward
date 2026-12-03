@@ -23,19 +23,22 @@ var project = steward.Project{
 	Name:       "steward",
 	Toolchains: map[string]string{"go": goVersion},
 	Verify: &steward.Verb{Steps: []steward.Step{
-		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain},
-		{Name: "Format", Phase: record.PhasePreflight, Run: checkFormat},
-		{Name: "Dashes", Phase: record.PhasePreflight, Run: checkDashes},
-		{Name: "Vet", Phase: record.PhaseCheck, Run: vetModules},
-		{Name: "Fixtures", Phase: record.PhaseCheck, Run: checkFixtures},
-		{Name: "Names", Phase: record.PhaseCheck, Run: checkNames},
-		{Name: "Tests", Phase: record.PhaseTest, Run: runTests},
+		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain, Description: toolchainDescription},
+		{Name: "Format", Phase: record.PhasePreflight, Run: checkFormat, Description: "every Go module is laid out as gofmt lays it out"},
+		{Name: "Dashes", Phase: record.PhasePreflight, Run: checkDashes, Description: "no file outside the fixtures holds an em-dash or an en-dash"},
+		{Name: "Vet", Phase: record.PhaseCheck, Run: vetModules, Description: "go vet finds nothing in any module"},
+		{Name: "Fixtures", Phase: record.PhaseCheck, Run: checkFixtures, Description: "every conformance fixture is what the case that writes it writes"},
+		{Name: "Names", Phase: record.PhaseCheck, Run: checkNames, Description: "no file names a project that uses this library"},
+		{Name: "Tests", Phase: record.PhaseTest, Run: runTests, Description: "the library's tests pass with the race detector"},
 	}},
 	Generate: &steward.Verb{Steps: []steward.Step{
-		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain},
-		{Name: "Fixtures", Phase: record.PhaseBuild, Run: generateFixtures},
+		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain, Description: toolchainDescription},
+		{Name: "Fixtures", Phase: record.PhaseBuild, Run: generateFixtures, Description: "writes every conformance fixture again, and removes any no case writes"},
 	}},
 }
+
+// toolchainDescription says what the Toolchain step checks, the same on every verb that runs it.
+const toolchainDescription = "the go on the path is the version every module is judged with"
 
 func main() {
 	os.Exit(steward.Run(project, os.Args[1:], steward.FromProcess()))

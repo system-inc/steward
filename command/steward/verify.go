@@ -1,10 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
-	"os/exec"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,20 +16,19 @@ import (
 // generatorDirectory is the conformance generator's module, relative to the project's root.
 const generatorDirectory = "conformance/generator"
 
-// checkToolchain refuses the run unless go and gofmt are on the path at the version the project declares, since
-// a verdict from another toolchain would be a different judge's.
+// checkToolchain refuses the run unless the go on the path is the version the project declares, since a verdict
+// from another toolchain would be a different judge's. gofmt comes with go, and the Format step that runs it is
+// refused, naming it, when it isn't on the path.
 func checkToolchain(stepContext *steward.Context) error {
-	if _, failure := exec.LookPath("gofmt"); failure != nil {
-		return steward.Refuse("gofmt isn't on the path, and this steward needs it")
-	}
-	result, failure := runTool(stepContext, stepContext.WorkingDirectory, "go", "env", "GOVERSION")
+	var standardOutput bytes.Buffer
+	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"env", "GOVERSION"}, StandardOutput: &standardOutput})
 	if failure != nil {
 		return failure
 	}
-	if result.failed {
+	if result.Failed() {
 		return steward.Refuse("go env GOVERSION failed, so the toolchain's version can't be read")
 	}
-	reported := strings.TrimSpace(string(result.standardOutput))
+	reported := strings.TrimSpace(standardOutput.String())
 	if reported != "go"+goVersion {
 		return steward.Refuse(fmt.Sprintf("this steward judges with go %s, and the go on the path reports %s", goVersion, reported))
 	}
@@ -46,16 +44,17 @@ func checkFormat(stepContext *steward.Context) error {
 	}
 	var unformatted []string
 	for _, module := range modules {
-		result, failure := runTool(stepContext, stepContext.WorkingDirectory, "gofmt", "-l", module)
+		var standardOutput bytes.Buffer
+		result, failure := stepContext.RunTool(steward.Tool{Name: "gofmt", Arguments: []string{"-l", module}, StandardOutput: &standardOutput})
 		if failure != nil {
 			return failure
 		}
-		listed := linesOf(string(result.standardOutput))
+		listed := linesOf(standardOutput.String())
 		outcome := record.StepPassed
-		if result.failed || len(listed) > 0 {
+		if result.Failed() || len(listed) > 0 {
 			outcome = record.StepFailed
 		}
-		if failure := stepContext.Unit(record.UnitEnded{Name: module, Outcome: outcome, Seconds: result.seconds}); failure != nil {
+		if failure := stepContext.Unit(record.UnitEnded{Name: module, Outcome: outcome, Seconds: result.Seconds}); failure != nil {
 			return failure
 		}
 		for _, file := range listed {
@@ -65,11 +64,11 @@ func checkFormat(stepContext *steward.Context) error {
 			}
 		}
 		// gofmt exits other than 0 only when it couldn't read a file, which lists nothing, so its own words say why.
-		if result.failed {
+		if result.Failed() {
 			if failure := stepContext.Failure(record.Failure{
 				Where:   new(module),
 				Message: "gofmt couldn't read every file of " + module,
-				Lines:   result.errorLines,
+				Lines:   result.Lines(),
 				Rerun:   new(shellCommand("gofmt", "-l", module)),
 			}); failure != nil {
 				return failure
@@ -147,21 +146,21 @@ func vetModules(stepContext *steward.Context) error {
 		return failure
 	}
 	for _, module := range modules {
-		result, failure := runTool(stepContext, filepath.Join(stepContext.WorkingDirectory, filepath.FromSlash(module)), "go", "vet", "./...")
+		result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"vet", "./..."}, Directory: module})
 		if failure != nil {
 			return failure
 		}
 		outcome := record.StepPassed
-		if result.failed {
+		if result.Failed() {
 			outcome = record.StepFailed
 		}
-		if failure := stepContext.Unit(record.UnitEnded{Name: module, Outcome: outcome, Seconds: result.seconds}); failure != nil {
+		if failure := stepContext.Unit(record.UnitEnded{Name: module, Outcome: outcome, Seconds: result.Seconds}); failure != nil {
 			return failure
 		}
-		if !result.failed {
+		if !result.Failed() {
 			continue
 		}
-		for _, line := range result.errorLines {
+		for _, line := range linesOf(string(result.Output)) {
 			parts := vetFindingPattern.FindStringSubmatch(line)
 			if parts == nil {
 				continue
@@ -183,7 +182,7 @@ func vetModules(stepContext *steward.Context) error {
 		if failure := stepContext.Failure(record.Failure{
 			Where:   new(module),
 			Message: "go vet found problems in " + module,
-			Lines:   result.errorLines,
+			Lines:   result.Lines(),
 			Rerun:   new(shellCommand("go", "-C", module, "vet", "./...")),
 		}); failure != nil {
 			return failure
@@ -195,15 +194,15 @@ func vetModules(stepContext *steward.Context) error {
 // checkFixtures runs the conformance generator's own drift check, which fails on any fixture that differs from
 // the case that writes it, is missing, or is written by no case.
 func checkFixtures(stepContext *steward.Context) error {
-	result, failure := runTool(stepContext, filepath.Join(stepContext.WorkingDirectory, filepath.FromSlash(generatorDirectory)), "go", "run", ".")
+	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"run", "."}, Directory: generatorDirectory})
 	if failure != nil {
 		return failure
 	}
-	if !result.failed {
+	if !result.Failed() {
 		return nil
 	}
 	// The generator lists each file that drifted on its own line, relative to its own directory.
-	for _, line := range result.errorLines {
+	for _, line := range linesOf(string(result.Output)) {
 		listed, isListed := strings.CutPrefix(line, "  ../")
 		if !isListed {
 			continue
@@ -218,7 +217,7 @@ func checkFixtures(stepContext *steward.Context) error {
 	}
 	return stepContext.Failure(record.Failure{
 		Message: "the conformance fixtures differ from the cases that write them; go run ./command/steward generate writes them again",
-		Lines:   result.errorLines,
+		Lines:   result.Lines(),
 		Rerun:   new(shellCommand("go", "-C", generatorDirectory, "run", ".")),
 	})
 }

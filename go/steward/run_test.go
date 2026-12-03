@@ -585,6 +585,103 @@ func TestGenerate(t *testing.T) {
 	)
 }
 
+// TestRemoveGenerated removes a generated file no generator makes any more, with a Generated finding, along
+// with any directory it leaves empty, and fails generate; a file already gone changes nothing, and run again on
+// the tree it fixed, generate passes.
+func TestRemoveGenerated(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	for _, path := range []string{"retired/old/table.txt", "kept/a.txt", "kept/b.txt"} {
+		full := filepath.Join(directory, filepath.FromSlash(path))
+		if failure := os.MkdirAll(filepath.Dir(full), 0o755); failure != nil {
+			t.Fatal(failure)
+		}
+		if failure := os.WriteFile(full, []byte(path+"\n"), 0o644); failure != nil {
+			t.Fatal(failure)
+		}
+	}
+	answers := make(chan error, 8)
+	project := steward.Project{Name: "example", Generate: &steward.Verb{Steps: []steward.Step{
+		step(&journal{}, "Tables", record.PhaseBuild, func(stepContext *steward.Context) error {
+			for _, path := range []string{"retired/old/table.txt", "kept/a.txt", "absent.txt"} {
+				if failure := stepContext.RemoveGenerated(path); failure != nil {
+					return failure
+				}
+			}
+			// A directory is refused, and one outside the root too: generate removes files one at a time, by name.
+			answers <- stepContext.RemoveGenerated("kept")
+			answers <- stepContext.RemoveGenerated("../outside.txt")
+			return nil
+		}),
+	}}}
+
+	drifted := runVerb(t, project, setup{arguments: []string{"generate"}, directory: directory})
+	expectExit(t, drifted, 1)
+	expectRecord(t, readLog(t, drifted),
+		"Begin Generate", "Started Tables",
+		"Finding Tables retired/old/table.txt Generated", "Finding Tables kept/a.txt Generated",
+		"Ended Tables Passed", "End Failed",
+	)
+	for range 2 {
+		if failure := <-answers; failure == nil {
+			t.Error("a directory, or a path outside the root, was taken as a generated file to remove")
+		}
+	}
+	if _, failure := os.Stat(filepath.Join(directory, "retired")); !errors.Is(failure, os.ErrNotExist) {
+		t.Errorf("the directory the removal left empty is still there: %v", failure)
+	}
+	if content, failure := os.ReadFile(filepath.Join(directory, "kept", "b.txt")); failure != nil || string(content) != "kept/b.txt\n" {
+		t.Errorf("a file beside the one removed holds %q, %v", content, failure)
+	}
+
+	steady := runVerb(t, project, setup{arguments: []string{"generate"}, directory: directory})
+	expectExit(t, steady, 0)
+	expectRecord(t, readLog(t, steady), "Begin Generate", "Started Tables", "Ended Tables Passed", "End Passed")
+	for range 2 {
+		<-answers
+	}
+
+	verifying := steward.Project{Name: "example", Verify: &steward.Verb{Steps: []steward.Step{step(&journal{}, "Tests", record.PhaseTest, func(stepContext *steward.Context) error {
+		answers <- stepContext.RemoveGenerated("kept/b.txt")
+		return nil
+	})}}}
+	expectExit(t, runVerb(t, verifying, setup{arguments: []string{"verify"}, directory: directory}), 0)
+	if failure := <-answers; failure == nil || !strings.Contains(failure.Error(), "only generate removes") {
+		t.Errorf("verify removing a generated file answered %v", failure)
+	}
+}
+
+// TestStepTextIsRelativeToTheRoot takes the project's root out of every text a step builds itself, in the
+// record and on standard error alike, not only out of an error it returns.
+func TestStepTextIsRelativeToTheRoot(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	project := verifyProject(step(&journal{}, "Tests", record.PhaseTest, func(stepContext *steward.Context) error {
+		root := stepContext.WorkingDirectory
+		if failure := stepContext.Unit(record.UnitEnded{Name: root + "/reader", Outcome: record.StepFailed, Seconds: 1}); failure != nil {
+			return failure
+		}
+		return stepContext.Failure(record.Failure{
+			Where:   new(root + "/reader"),
+			Message: "TestReader failed in " + root + "/reader/reader_test.go",
+			Lines:   []string{root + "/reader/reader_test.go:40: misread", "cd " + root},
+			Rerun:   new("go -C " + root + "/reader test -run TestReader"),
+		})
+	}))
+	result := runVerb(t, project, setup{arguments: []string{"verify"}, directory: directory})
+	expectExit(t, result, 1)
+	read := readLog(t, result)
+	unit := read.Objects[2].Object.(record.UnitEnded)
+	failure := read.Objects[3].Object.(record.Failure)
+	if unit.Name != "reader" || *failure.Where != "reader" || failure.Message != "TestReader failed in reader/reader_test.go" ||
+		!slices.Equal(failure.Lines, []string{"reader/reader_test.go:40: misread", "cd ."}) || *failure.Rerun != "go -C reader test -run TestReader" {
+		t.Errorf("the record holds %+v and %+v", unit, failure)
+	}
+	if strings.Contains(result.stderr, directory) || !strings.Contains(result.stderr, "Tests failed: TestReader failed in reader/reader_test.go") {
+		t.Errorf("standard error holds the root, or not the failure:\n%s", result.stderr)
+	}
+}
+
 // TestGeneratedStaysUnderTheRoot refuses a generated path that would leave the project's root, and a
 // generated file on any verb but generate.
 func TestGeneratedStaysUnderTheRoot(t *testing.T) {

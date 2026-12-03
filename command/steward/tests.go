@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -50,7 +49,10 @@ func runTests(stepContext *steward.Context) error {
 	if failure != nil {
 		return failure
 	}
-	result, failure := runTool(stepContext, filepath.Join(root, testedModule), "go", "test", "-race", "-json", "./...")
+	// go test writes its events on standard output, taken whole here to be parsed, however long; what it says
+	// outside them goes to standard error, which the result keeps.
+	var events bytes.Buffer
+	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"test", "-race", "-json", "./..."}, Directory: testedModule, StandardOutput: &events})
 	if failure != nil {
 		return failure
 	}
@@ -60,16 +62,17 @@ func runTests(stepContext *steward.Context) error {
 	testOutput := map[testKey][]string{}
 	var failedTests []testKey
 	testsRun := uint64(0)
-	scanner := bufio.NewScanner(bytes.NewReader(result.standardOutput))
+	scanner := bufio.NewScanner(&events)
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
 		var event testEvent
 		// With -json go writes only events here, and what it says outside them goes to standard error, which
-		// result.errorLines holds.
+		// the result keeps.
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
 			continue
 		}
-		output := strings.TrimRight(withoutRoot(event.Output, root), "\n")
+		// The record's writer takes the project's root out of each line, as it does of every text.
+		output := strings.TrimRight(event.Output, "\n")
 		switch {
 		case event.Action == "build-output":
 			packageOutput[event.ImportPath] = append(packageOutput[event.ImportPath], output)
@@ -146,10 +149,10 @@ func runTests(stepContext *steward.Context) error {
 		}
 	}
 	// go test failed and named nothing that did, so its own words are all there is.
-	if result.failed && !recorded {
+	if result.Failed() && !recorded {
 		return stepContext.Failure(record.Failure{
 			Message: "go test failed without naming a package or a test that did",
-			Lines:   result.errorLines,
+			Lines:   result.Lines(),
 			Rerun:   new(shellCommand("go", "-C", testedModule, "test", "-race", "./...")),
 		})
 	}
