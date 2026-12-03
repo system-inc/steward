@@ -21,7 +21,7 @@ Run with no arguments, a verb does its whole job. A project may add flags of its
 - `--record <destination>`: where the record goes. `Log` prints it framed on standard output (Record.md, On a log). A path writes it as plain JSON lines to that file, replacing it. With no `--record`, the record is printed framed when standard output isn't a terminal, and kept back when it is, so a runner always gets it and a person's terminal isn't filled with frames.
 - `--help`: what the verb does and every flag it takes, then exit 0, running nothing.
 
-An argument the verb doesn't know is refused (exit 2), naming it, never ignored.
+An argument the verb doesn't know, a verb the project doesn't hold, and a flag that takes a value given none (`--record` alone) are refused (exit 2), naming them, never ignored or defaulted.
 
 ### Inputs
 
@@ -52,6 +52,15 @@ A variable that is set but can't be read as its grammar says (an event outside t
 
 Only 0 is good. Every other code, including one not listed here, reads as not good. The record's `End.outcome` names the same outcome as the exit; where they disagree, the exit wins and the reader says so.
 
+### When a run judges nothing
+
+A run that is refused, held for later or out of time still writes its record, so a runner reads why rather than guessing from silence: `Begin` (and, for `explain`, its `Declaration`), the steps as far as they went, and `End` with its outcome and its `reason` (Record.md, End). Only a command line naming no verb, or a verb no steward has, writes no record, since `Begin` needs a verb; it says why on standard error and exits 2.
+
+- **Refused before any step:** an argument, an input, or the project's own declaration that doesn't read. No step runs.
+- **A step refuses or says not now:** that step judged nothing, so it is recorded `Skipped`, every later step is `Skipped`, and the run ends `Refused` (2) or `NotNow` (75).
+- **The deadline passes:** the step running then is recorded `Failed` with a `Failure` naming the deadline, every later step `Skipped`, and the run ends `TimedOut` (124).
+- **A step panics or crashes the steward's own code:** that step is `Failed`, with a `Failure` holding what the crash said, never a record cut off with no `End`.
+
 ### Fail closed
 
 - A step that didn't run is `Skipped`, never `Passed`. A skipped step is recorded with its `StepEnded`, so the record shows what wasn't judged.
@@ -69,7 +78,7 @@ A verb's work is a sequence of steps, each with its project's own name and a pha
 
 ### Output
 
-Standard output carries one line per step as it ends, its name, outcome and seconds, then the record's frames when they go to the log. Standard error carries what the step's tools said, so a person reading the log sees why. Every text a steward prints holds paths relative to the project's root, never the machine's own paths.
+Standard output carries one line per step as it ends, its name, outcome and seconds, then the record's frames when they go to the log. Those lines are for people and have no grammar a reader may depend on; the record is what's read. A line a step left unfinished is ended before a frame is printed, so a frame always starts its own line. Standard error carries what the step's tools said, so a person reading the log sees why. Every text a steward prints holds paths relative to the project's root, never the machine's own paths.
 
 ## The five
 
@@ -91,7 +100,7 @@ Build, sign, package, publish. Its steps are `Build`, `Package` and `Publish`, a
 
 ### generate
 
-Rebuild everything derived from the project's sources, then fail on drift. Writes every generated file in place, prints a `Finding` (rule `Generated`) for each file whose bytes changed, and exits 1 if any did, 0 if none did. Run by hand, it fixes the tree and says what to commit. Run by a runner on a clean checkout, a drift fails the change.
+Rebuild everything derived from the project's sources, then fail on drift. Writes every generated file in place, prints a `Finding` (rule `Generated`) for each file whose bytes changed, and exits 1 if any did, 0 if none did. A drift fails no step, so every generator still runs and the tree is left whole; the run ends `Failed` on its findings alone. Run by hand, it fixes the tree and says what to commit. Run by a runner on a clean checkout, a drift fails the change.
 
 ### explain
 
