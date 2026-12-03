@@ -1,0 +1,47 @@
+{
+    "exit": 2,
+    "record": {
+        "answer": "Read",
+        "outcome": "Refused",
+        "notes": [],
+        "objects": [
+            {
+                "type": "Begin",
+                "format": "StewardRecord",
+                "version": 1,
+                "verb": "Explain",
+                "project": "example"
+            },
+            {
+                "type": "Declaration",
+                "verbs": {
+                    "Verify": {
+                        "steps": [
+                            {
+                                "name": "Tests",
+                                "phase": "Test"
+                            }
+                        ]
+                    }
+                },
+                "toolchains": {},
+                "inputs": [
+                    "STEWARD_EVENT",
+                    "STEWARD_CANDIDATE",
+                    "STEWARD_HISTORY",
+                    "STEWARD_TASK",
+                    "STEWARD_BASELINE",
+                    "STEWARD_CACHE"
+                ],
+                "metrics": [],
+                "events": {}
+            },
+            {
+                "type": "End",
+                "outcome": "Refused",
+                "reason": "<any>"
+            }
+        ]
+    },
+    "framesOnStandardOutput": true
+}

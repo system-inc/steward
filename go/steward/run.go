@@ -90,10 +90,8 @@ func Run(project Project, arguments []string, environment Environment) int {
 		return exitCodes[record.OutcomeRefused]
 	}
 
-	if parsed.help {
-		if parsed.verbProblem != nil {
-			return refuse(parsed.verbProblem)
-		}
+	// Help for a verb the project doesn't hold isn't help: the verb is refused, and its record says so below.
+	if parsed.help && parsed.verbProblem == nil {
 		writeHelp(lineStart{guard: output}, project, parsed)
 		return exitCodes[record.OutcomePassed]
 	}

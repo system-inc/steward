@@ -14,13 +14,30 @@ One directory per case, each a rule of contract/Record.md:
 
 An implementation's test reads every directory, hands its reader the input with the exit and the declaration, and compares its answer with `expected.json` as JSON values. A case with no directory is no case, and a directory the test doesn't read is a test that passes too easily, so each implementation also checks that it read as many cases as there are directories.
 
+## verbs/
+
+One directory per case, each a rule of contract/Verbs.md, run against a project declared as data so every implementation builds the same one:
+
+- `case.json`: what the steward is run with.
+  - `description` says the rule in a sentence.
+  - `project` is the scripted project: `name`, `toolchains`, `inputs`, `metrics`, `events` (from an event's name to its fields' types), and `verbs`, from a verb as a person types it (`verify`, `measure`, `release`, `generate`) to `{steps, flags: [{name, takesValue, help}], deadlineMilliseconds?}`.
+  - Each step is `{name, phase, does}`, and `does` is a list of actions run in order, each an object of one key from a closed set. `Pass`, `Replay` (the verdict was replayed) and `WaitForDeadline` (wait until the verb's deadline passes, then answer that it did) hold nothing. `Fail` (answer an error) and `Panic` hold a `message`; `Refuse` and `NotNow` hold a `reason`. `Failure`, `Unit`, `Count`, `Finding`, `Metric`, `Event`, `Artifact` and `Baseline` record that object, holding its fields as the record spells them, the step filled in. `Landing` holds `tree` and `message`, `Generated` holds `path` and `content`, and `ExpectBaseline` answers an error unless the step was handed `value` as its baseline, `null` meaning none. An action whose call is refused answers that refusal, and the first action that answers an error ends the step with it. An empty `does` passes.
+  - `arguments` follow the program's name, `variables` are the whole environment the steward sees, `terminal` says whether standard output is one, and `files`, each relative path to its content, are laid in a fresh working directory before the run.
+- `expected.json`: what the run must leave.
+  - `exit` is its exit code.
+  - `record` is the reader's answer, in record/'s shape, for the record the run wrote: read from the file when `--record <path>` names one, otherwise from standard output as a log, handed the run's exit. It is `null` when the run wrote none.
+  - `files`, when present, is every file in the working directory after the run, by relative path.
+  - `framesOnStandardOutput` says whether any line of standard output is a frame or an end line.
+
+An implementation's test builds the project from the script, runs the verb with exactly that command line and environment, and compares. Every `seconds` field, at any depth, is taken out of both sides first, since times differ from machine to machine. In `expected.json`, the text `<any>` matches any text that isn't empty, and is used only for wording the contract leaves to the implementation: an End's reason, a Finding's message for a generated file, and a Failure the implementation writes in its own words. Everything else must match exactly, and each implementation checks that it ran as many cases as there are directories.
+
 ## generator/
 
-The fixtures are written by a program, since a frame's base64 and an end line's sha256 can't be typed by hand. Each case in generator/cases.go builds its input and states its expected answer by hand, never by running a reader, so a reader's mistake can't confirm itself.
+The fixtures are written by a program, since a frame's base64 and an end line's sha256 can't be typed by hand. Each case in generator/cases.go and generator/verbcases.go builds its input and states its expected answer by hand, never by running a reader or a steward, so an implementation's mistake can't confirm itself.
 
 ```
 cd conformance/generator
-go run . -write    write every case under record/
+go run . -write    write every case under record/ and verbs/
 go run .           read them back, and fail on any file that differs, is missing, or no case names
 ```
 

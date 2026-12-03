@@ -1,0 +1,38 @@
+{
+    "description": "Publishing can't be taken back, so release without --version is refused before any step, exit 2.",
+    "project": {
+        "name": "example",
+        "toolchains": {},
+        "inputs": [],
+        "metrics": [],
+        "events": {},
+        "verbs": {
+            "release": {
+                "steps": [
+                    {
+                        "name": "Compile",
+                        "phase": "Build",
+                        "does": []
+                    },
+                    {
+                        "name": "Package",
+                        "phase": "Package",
+                        "does": []
+                    },
+                    {
+                        "name": "Publish",
+                        "phase": "Publish",
+                        "does": []
+                    }
+                ],
+                "flags": []
+            }
+        }
+    },
+    "arguments": [
+        "release"
+    ],
+    "variables": {},
+    "terminal": false,
+    "files": {}
+}

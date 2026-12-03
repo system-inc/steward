@@ -1,0 +1,476 @@
+package main
+
+import (
+	"encoding/base64"
+	"strings"
+)
+
+// exampleTree is a tree a landing names.
+const exampleTree = "89abcdef0123456789abcdef0123456789abcdef"
+
+// stewardInputs are the runner's variables in the order contract/Verbs.md's Inputs table lists them, the order a
+// declaration names them in before the project's own.
+const stewardInputs = `"STEWARD_EVENT","STEWARD_CANDIDATE","STEWARD_HISTORY","STEWARD_TASK","STEWARD_BASELINE","STEWARD_CACHE"`
+
+// singleTestsProject holds verify with one step that passes: what a case that tests the command line runs.
+var singleTestsProject = holding("verify", verbOf(stepOf("Tests", "Test")))
+
+// singleTestsRecord is the record singleTestsProject's verify writes when it passes.
+var singleTestsRecord = []string{beginOf("Verify"), startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed")}
+
+// singleTestsDeclaration is the Declaration explain writes for singleTestsProject.
+const singleTestsDeclaration = `{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Tests","phase":"Test"}]}},"toolchains":{},"inputs":[` + stewardInputs + `],"metrics":[],"events":{}}`
+
+// flaggedProject holds verify with flags of its own: a switch and one that takes a value.
+var flaggedProject = holding("verify", scriptedVerb{
+	Steps: []scriptedStep{stepOf("Tests", "Test")},
+	Flags: []scriptedFlag{
+		{Name: "quick", Help: "the quick tier"},
+		{Name: "shard", TakesValue: true, Help: "which shard to run"},
+	},
+})
+
+// measuredProject declares a metric and an event, and holds measure with a quiet check and a measurement.
+func measuredProject(measurement ...action) scriptedProject {
+	project := holding("measure", verbOf(
+		stepOf("Speed", "Measure", measurement...),
+		stepOf("Quiet", "Preflight"),
+	))
+	project.Metrics = []scriptedMetric{{Name: "warm root", Unit: "s", Better: "Lower"}, {Name: "cold root", Unit: "s", Better: "Lower"}}
+	project.Events = map[string]map[string]string{"BlockBuilt": {"block": "String", "units": "Number", "vouched": "Boolean"}}
+	return project
+}
+
+// quietlessProject holds measure on a machine that isn't quiet: its quiet check says not now.
+var quietlessProject = holding("measure", verbOf(
+	stepOf("Speed", "Measure"),
+	stepOf("Quiet", "Preflight", notNow("the machine isn't quiet")),
+))
+
+// releaseProject holds release, building, packaging and publishing.
+var releaseProject = holding("release", verbOf(
+	stepOf("Compile", "Build"),
+	stepOf("Package", "Package"),
+	stepOf("Publish", "Publish"),
+))
+
+// landingProject holds verify: a step that asks to land a tree, then tests that do what they're given.
+func landingProject(tests ...action) scriptedProject {
+	return holding("verify", verbOf(
+		stepOf("Stamp", "Build", landing(exampleTree, "Stamp the version")),
+		stepOf("Tests", "Test", tests...),
+	))
+}
+
+// generatingProject holds generate: two steps writing three generated files.
+var generatingProject = holding("generate", verbOf(
+	stepOf("Tables", "Build", generated("steady.txt", "steady\n"), generated("generated/table.txt", "new table\n")),
+	stepOf("Index", "Build", generated("index.txt", "new index\n")),
+))
+
+// generatedTree is the tree generatingProject leaves, and staleTree one it changes two files of.
+var (
+	generatedTree = map[string]string{"steady.txt": "steady\n", "generated/table.txt": "new table\n", "index.txt": "new index\n"}
+	staleTree     = map[string]string{"steady.txt": "steady\n", "generated/table.txt": "old table\n", "index.txt": "old index\n"}
+)
+
+func base64Of(text string) string {
+	return base64.StdEncoding.EncodeToString([]byte(text))
+}
+
+// verbCases are every verb fixture: each a rule of contract/Verbs.md, with the answer the contract gives, stated
+// by hand.
+func verbCases() []verbCase {
+	var cases []verbCase
+	add := func(testCase verbCase) { cases = append(cases, testCase) }
+
+	// Steps, their order, and the exit each outcome names.
+	add(verbCase{
+		name: "VerifyPasses", description: "A green verify: every step passes, each object a step adds is recorded under its name, exit 0.",
+		project: holding("verify", verbOf(
+			stepOf("Compile", "Build",
+				unit(map[string]any{"name": "reader", "outcome": "Passed", "seconds": 1.5, "why": "its imports changed", "shard": map[string]any{"index": 1, "of": 2}, "slowest": map[string]any{"name": "TestFrames", "seconds": 0.5}}),
+				count("packages", 3)),
+			stepOf("Tests", "Test",
+				finding(map[string]any{"file": "reader/frames.go", "line": 12, "column": 4, "rule": "no-shadow", "message": "lines shadows the outer lines"})),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"),
+			startedOf("Compile", "Build"),
+			`{"type":"UnitEnded","step":"Compile","name":"reader","outcome":"Passed","why":"its imports changed","shard":{"index":1,"of":2},"slowest":{"name":"TestFrames"}}`,
+			`{"type":"Count","name":"packages","value":3,"step":"Compile"}`,
+			endedOf("Compile", "Build", "Passed"),
+			startedOf("Tests", "Test"),
+			`{"type":"Finding","step":"Tests","file":"reader/frames.go","line":12,"column":4,"rule":"no-shadow","message":"lines shadows the outer lines"}`,
+			endedOf("Tests", "Test", "Passed"),
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name:        "FailsFast",
+		description: "The first failed step ends the verb with its Failure, every later step is Skipped unrun, and a Measure step declared first is never measured, exit 1.",
+		project: holding("verify", verbOf(
+			stepOf("Speed", "Measure"),
+			stepOf("Tests", "Test"),
+			stepOf("Compile", "Build", failing("source/main.go:3: undefined: reader")),
+			stepOf("Format", "Preflight"),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"),
+			startedOf("Format", "Preflight"), endedOf("Format", "Preflight", "Passed"),
+			startedOf("Compile", "Build"), failureOf("Compile", "source/main.go:3: undefined: reader"), endedOf("Compile", "Build", "Failed"),
+			endedOf("Tests", "Test", "Skipped"),
+			endedOf("Speed", "Measure", "Skipped"),
+			endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name:        "RunsStepsInPhaseOrder",
+		description: "Steps run in the contract's phase order whatever order they were declared in, the declared order kept within a phase, and Measure after every step that judges the change.",
+		project: holding("verify", verbOf(
+			stepOf("Speed", "Measure"),
+			stepOf("Tests", "Test"),
+			stepOf("Vet", "Check"),
+			stepOf("Compile", "Build"),
+			stepOf("Lint", "Check"),
+			stepOf("Format", "Preflight"),
+			stepOf("Toolchain", "Prepare"),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"),
+			startedOf("Toolchain", "Prepare"), endedOf("Toolchain", "Prepare", "Passed"),
+			startedOf("Format", "Preflight"), endedOf("Format", "Preflight", "Passed"),
+			startedOf("Compile", "Build"), endedOf("Compile", "Build", "Passed"),
+			startedOf("Vet", "Check"), endedOf("Vet", "Check", "Passed"),
+			startedOf("Lint", "Check"), endedOf("Lint", "Check", "Passed"),
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"),
+			startedOf("Speed", "Measure"), endedOf("Speed", "Measure", "Passed"),
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "EndsRefusedWhenAStepRefuses", description: "A step that refuses judged nothing: it and every later step are Skipped, and the run ends Refused with a reason, exit 2.",
+		project: holding("verify", verbOf(
+			stepOf("Toolchain", "Prepare", refusing("go 1.27 isn't installed")),
+			stepOf("Tests", "Test"),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(2, "Refused",
+			beginOf("Verify"), startedOf("Toolchain", "Prepare"), endedOf("Toolchain", "Prepare", "Skipped"),
+			endedOf("Tests", "Test", "Skipped"), endOf("Refused"),
+		),
+	})
+	add(verbCase{
+		name: "EndsNotNowWhenAStepSaysNotNow", description: "A step that says not now judged nothing: it and every later step are Skipped, and the run ends NotNow with a reason, exit 75.",
+		project:   quietlessProject,
+		arguments: []string{"measure"},
+		expected: ranFramed(75, "NotNow",
+			beginOf("Measure"), startedOf("Quiet", "Preflight"), endedOf("Quiet", "Preflight", "Skipped"),
+			endedOf("Speed", "Measure", "Skipped"), endOf("NotNow"),
+		),
+	})
+	add(verbCase{
+		name: "FailsAStepThatPanics", description: "A step that crashes the steward's own code is Failed with a Failure holding what the crash said, later steps Skipped, and the record still ends, exit 1.",
+		project: holding("verify", verbOf(
+			stepOf("Tests", "Test", panicking("an index out of range")),
+			stepOf("Speed", "Measure"),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"), startedOf("Tests", "Test"), failureOf("Tests", anyText), endedOf("Tests", "Test", "Failed"),
+			endedOf("Speed", "Measure", "Skipped"), endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name:        "TimesOutAtTheDeadline",
+		description: "The step running when the verb's deadline passes is Failed with a Failure naming the deadline, later steps Skipped, and the run ends TimedOut with a reason, exit 124.",
+		project: holding("verify", scriptedVerb{
+			Steps:                []scriptedStep{stepOf("Tests", "Test", waitingForDeadline()), stepOf("Speed", "Measure")},
+			Flags:                []scriptedFlag{},
+			DeadlineMilliseconds: 50,
+		}),
+		arguments: []string{"verify"},
+		expected: ranFramed(124, "TimedOut",
+			beginOf("Verify"), startedOf("Tests", "Test"), failureOf("Tests", anyText), endedOf("Tests", "Test", "Failed"),
+			endedOf("Speed", "Measure", "Skipped"), endOf("TimedOut"),
+		),
+	})
+	add(verbCase{
+		name: "RecordsReplayedSteps", description: "A step whose verdict was replayed from a kept one is Replayed, which counts as passed.",
+		project:   holding("verify", verbOf(stepOf("Lint", "Check", replaying()), stepOf("Tests", "Test", replaying()))),
+		arguments: []string{"verify"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"), startedOf("Lint", "Check"), endedOf("Lint", "Check", "Replayed"),
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Replayed"), endOf("Passed"),
+		),
+	})
+	failureFields := map[string]any{
+		"where": "reader", "test": "TestReader", "file": "reader/reader_test.go", "line": 40, "message": "a frame was misread",
+		"lines": []string{"want 3 objects", "got 2"}, "rerun": "go test ./reader -run TestReader",
+	}
+	add(verbCase{
+		name:        "FailsAStepThatRecordedAFailure",
+		description: "A Failure says why a step failed, so a step that recorded one is Failed though it went on to finish, with no second Failure, exit 1.",
+		project: holding("verify", verbOf(
+			stepOf("Tests", "Test", failure(failureFields)),
+			stepOf("Speed", "Measure"),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"), startedOf("Tests", "Test"),
+			`{"type":"Failure","step":"Tests","where":"reader","test":"TestReader","file":"reader/reader_test.go","line":40,"message":"a frame was misread","lines":["want 3 objects","got 2"],"rerun":"go test ./reader -run TestReader"}`,
+			endedOf("Tests", "Test", "Failed"), endedOf("Speed", "Measure", "Skipped"), endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name:        "MeasurePasses",
+		description: "measure hands its step the baseline the runner gave, and records each metric, taken or not, a declared event and the next baseline.",
+		project: measuredProject(
+			expectingBaseline(`{"warm root":0.5}`),
+			metric(map[string]any{"name": "warm root", "value": 0.42, "unit": "s", "better": "Lower", "measured": "Measured"}),
+			metric(map[string]any{"name": "cold root", "unit": "s", "better": "Lower", "measured": "NotQuiet"}),
+			event("BlockBuilt", map[string]any{"block": "stage3", "units": 120, "vouched": true}),
+			baseline(`{"warm root":0.42}`),
+		),
+		arguments: []string{"measure"},
+		variables: map[string]string{"STEWARD_BASELINE": base64Of(`{"warm root":0.5}`)},
+		expected: ranFramed(0, "Passed",
+			beginOf("Measure"),
+			startedOf("Quiet", "Preflight"), endedOf("Quiet", "Preflight", "Passed"),
+			startedOf("Speed", "Measure"),
+			`{"type":"Metric","name":"warm root","value":0.42,"unit":"s","better":"Lower","measured":"Measured"}`,
+			`{"type":"Metric","name":"cold root","unit":"s","better":"Lower","measured":"NotQuiet"}`,
+			`{"type":"Event","name":"BlockBuilt","fields":{"block":"stage3","units":120,"vouched":true}}`,
+			`{"type":"Baseline","value":{"warm root":0.42}}`,
+			endedOf("Speed", "Measure", "Passed"),
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "ReadsAnEmptyBaselineAsNone", description: "STEWARD_BASELINE set but empty means there is no baseline: the run isn't refused, and its step is handed none.",
+		project:   measuredProject(expectingBaseline(`null`)),
+		arguments: []string{"measure"},
+		variables: map[string]string{"STEWARD_BASELINE": ""},
+		expected: ranFramed(0, "Passed",
+			beginOf("Measure"),
+			startedOf("Quiet", "Preflight"), endedOf("Quiet", "Preflight", "Passed"),
+			startedOf("Speed", "Measure"), endedOf("Speed", "Measure", "Passed"),
+			endOf("Passed"),
+		),
+	})
+
+	// Refused before any step: the record says Refused where a verb is named, and none is written where none is.
+	add(verbCase{
+		name: "RefusesAnUnknownArgument", description: "An argument the verb doesn't know is refused, never ignored, and no step runs, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify", "--fast"}, expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesWithoutAVerb", description: "A command line naming no verb writes no record, since Begin needs a verb, exit 2.",
+		project: singleTestsProject, arguments: []string{}, expected: refusedWithoutARecord(),
+	})
+	add(verbCase{
+		name: "RefusesAnUnknownVerb", description: "A verb no steward has writes no record, exit 2.",
+		project: singleTestsProject, arguments: []string{"deploy"}, expected: refusedWithoutARecord(),
+	})
+	add(verbCase{
+		name: "RefusesAVerbNotHeld", description: "A verb the project doesn't hold is refused, and its record says so, exit 2.",
+		project: singleTestsProject, arguments: []string{"measure"}, expected: refusedBeforeAnyStep("Measure"),
+	})
+	add(verbCase{
+		name: "RefusesRecordWithoutAValue", description: "--record alone is refused, never defaulted; with no destination named, the record goes where none sends it.",
+		project: singleTestsProject, arguments: []string{"verify", "--record"}, expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesAProjectFlagWithoutItsValue", description: "A project's own flag that takes a value, given none, is refused, exit 2.",
+		project: flaggedProject, arguments: []string{"verify", "--shard"}, expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "TakesTheProjectsOwnFlags", description: "A project's own flags, a switch and one with its value, are taken.",
+		project: flaggedProject, arguments: []string{"verify", "--quick", "--shard", "2"},
+		expected: ranFramed(0, "Passed", singleTestsRecord...),
+	})
+	add(verbCase{
+		name: "RefusesAnEventOutsideItsSet", description: "STEWARD_EVENT set to a word outside Land, Fill, Push and Ask is refused, never read as unset, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_EVENT": "Merge"},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesACandidateThatIsNotACommit", description: "STEWARD_CANDIDATE that isn't 40 hex digits is refused, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_CANDIDATE": "HEAD"},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesABaselineThatIsNotBase64", description: "STEWARD_BASELINE that isn't base64 is refused, exit 2.",
+		project: measuredProject(), arguments: []string{"measure"}, variables: map[string]string{"STEWARD_BASELINE": "not base64!"},
+		expected: refusedBeforeAnyStep("Measure"),
+	})
+	add(verbCase{
+		name: "RefusesABaselineThatIsNotJson", description: "STEWARD_BASELINE that is base64 of something that isn't JSON is refused, exit 2.",
+		project: measuredProject(), arguments: []string{"measure"}, variables: map[string]string{"STEWARD_BASELINE": base64Of("{nope")},
+		expected: refusedBeforeAnyStep("Measure"),
+	})
+	add(verbCase{
+		name: "RefusesAHistoryThatIsAFile", description: "STEWARD_HISTORY naming a file, not a directory, is refused, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_HISTORY": "history"},
+		files: map[string]string{"history": "a file, not a repository\n"}, expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesACacheThatIsNotThere", description: "STEWARD_CACHE naming nothing that exists is refused, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_CACHE": "kept"},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesReleaseWithoutAVersion", description: "Publishing can't be taken back, so release without --version is refused before any step, exit 2.",
+		project: releaseProject, arguments: []string{"release"}, expected: refusedBeforeAnyStep("Release"),
+	})
+
+	// Where the record goes.
+	add(verbCase{
+		name: "WritesTheRecordToTheLog", description: "--record Log prints the record framed on standard output, even to a terminal.",
+		project: singleTestsProject, arguments: []string{"verify", "--record", "Log"}, terminal: true,
+		expected: ranFramed(0, "Passed", singleTestsRecord...),
+	})
+	add(verbCase{
+		name: "WritesTheRecordToAFile", description: "--record with a path writes the record as plain lines to that file, and frames nothing.",
+		project: singleTestsProject, arguments: []string{"verify", "--record", "run.jsonl"},
+		expected: verbExpected{Exit: 0, Record: recordOf("Passed", singleTestsRecord...), FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "KeepsTheRecordFromATerminal", description: "With no --record and a terminal on standard output, the record is kept back.",
+		project: singleTestsProject, arguments: []string{"verify"}, terminal: true,
+		expected: verbExpected{Exit: 0, Record: nil, FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "FramesTheRecordOffATerminal", description: "With no --record and no terminal on standard output, the record is printed framed.",
+		project: singleTestsProject, arguments: []string{"verify"},
+		expected: ranFramed(0, "Passed", singleTestsRecord...),
+	})
+
+	// Events.
+	add(verbCase{
+		name: "SkipsMeasureOnFill", description: "A Fill event judges the base and measures nothing: its Measure step is Skipped unrun, and the run passes.",
+		project:   holding("verify", verbOf(stepOf("Speed", "Measure", failing("a fill measured")), stepOf("Tests", "Test"))),
+		arguments: []string{"verify"}, variables: map[string]string{"STEWARD_EVENT": "Fill"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"), startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"),
+			endedOf("Speed", "Measure", "Skipped"), endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "LandsAfterEveryStepPassed", description: "On a Land event whose every step passed, the Landing a step asked for is written after the last step.",
+		project: landingProject(), arguments: []string{"verify"}, variables: map[string]string{"STEWARD_EVENT": "Land"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"), startedOf("Stamp", "Build"), endedOf("Stamp", "Build", "Passed"),
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"),
+			`{"type":"Landing","tree":"`+exampleTree+`","message":"Stamp the version"}`,
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "LandsNothingAfterAFailure", description: "On a Land event, a step that fails after a landing was asked for leaves no Landing in the record.",
+		project:   landingProject(failing("a test failed")),
+		arguments: []string{"verify"}, variables: map[string]string{"STEWARD_EVENT": "Land"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"), startedOf("Stamp", "Build"), endedOf("Stamp", "Build", "Passed"),
+			startedOf("Tests", "Test"), failureOf("Tests", "a test failed"), endedOf("Tests", "Test", "Failed"),
+			endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name:        "RefusesALandingOnPush",
+		description: "Only a Land event lands: asked for on a Push, the landing is refused to the step that asked, which fails with that refusal, and the record holds no Landing.",
+		project:     landingProject(), arguments: []string{"verify"}, variables: map[string]string{"STEWARD_EVENT": "Push"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"), startedOf("Stamp", "Build"), failureOf("Stamp", anyText), endedOf("Stamp", "Build", "Failed"),
+			endedOf("Tests", "Test", "Skipped"), endOf("Failed"),
+		),
+	})
+
+	// generate.
+	add(verbCase{
+		name:        "GenerateFailsOnDrift",
+		description: "generate writes every generated file in place, records a Generated Finding for each whose bytes changed, fails no step, and ends Failed on its findings, exit 1.",
+		project:     generatingProject, arguments: []string{"generate"}, files: staleTree,
+		expected: verbExpected{
+			Exit: 1,
+			Record: recordOf("Failed",
+				beginOf("Generate"),
+				startedOf("Tables", "Build"),
+				`{"type":"Finding","step":"Tables","file":"generated/table.txt","rule":"Generated","message":"`+anyText+`"}`,
+				endedOf("Tables", "Build", "Passed"),
+				startedOf("Index", "Build"),
+				`{"type":"Finding","step":"Index","file":"index.txt","rule":"Generated","message":"`+anyText+`"}`,
+				endedOf("Index", "Build", "Passed"),
+				endOf("Failed"),
+			),
+			Files: generatedTree, FramesOnStandardOutput: true,
+		},
+	})
+	add(verbCase{
+		name: "GeneratePassesWithoutDrift", description: "generate on a tree already holding every generated file changes nothing, finds nothing and passes.",
+		project: generatingProject, arguments: []string{"generate"}, files: generatedTree,
+		expected: verbExpected{
+			Exit: 0,
+			Record: recordOf("Passed",
+				beginOf("Generate"),
+				startedOf("Tables", "Build"), endedOf("Tables", "Build", "Passed"),
+				startedOf("Index", "Build"), endedOf("Index", "Build", "Passed"),
+				endOf("Passed"),
+			),
+			Files: generatedTree, FramesOnStandardOutput: true,
+		},
+	})
+
+	// explain.
+	explainedProject := exampleProject(map[string]scriptedVerb{
+		"verify":  verbOf(stepOf("Tests", "Test"), stepOf("Compile", "Build"), stepOf("Speed", "Measure"), stepOf("Format", "Preflight")),
+		"measure": verbOf(stepOf("Speed", "Measure"), stepOf("Quiet", "Preflight")),
+	})
+	explainedProject.Toolchains = map[string]string{"go": "1.27.4"}
+	explainedProject.Inputs = []string{"EXAMPLE_ROOT"}
+	explainedProject.Metrics = []scriptedMetric{{Name: "warm root", Unit: "s", Better: "Lower"}}
+	explainedProject.Events = map[string]map[string]string{"BlockBuilt": {"block": "String", "units": "Number", "vouched": "Boolean"}}
+	add(verbCase{
+		name:        "ExplainsTheDeclaration",
+		description: "explain with no argument records one Declaration right after Begin: each verb held with its steps in the order they run, the toolchains, every input read, the metrics and the events.",
+		project:     explainedProject, arguments: []string{"explain"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Explain"),
+			`{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Format","phase":"Preflight"},{"name":"Compile","phase":"Build"},{"name":"Tests","phase":"Test"},{"name":"Speed","phase":"Measure"}]},"Measure":{"steps":[{"name":"Quiet","phase":"Preflight"},{"name":"Speed","phase":"Measure"}]}},"toolchains":{"go":"1.27.4"},"inputs":[`+stewardInputs+`,"EXAMPLE_ROOT"],"metrics":[{"name":"warm root","unit":"s","better":"Lower"}],"events":{"BlockBuilt":{"block":"String","units":"Number","vouched":"Boolean"}}}`,
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "ExplainsARecordInAFile", description: "explain reads a record file that reads whole, here of a failed run, and exits 0, since the record read.",
+		project: singleTestsProject, arguments: []string{"explain", "run.jsonl"},
+		files:    map[string]string{"run.jsonl": wholeRecord(redVerify)},
+		expected: ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")),
+	})
+	add(verbCase{
+		name: "ExplainsARecordInALog", description: "explain reads a record framed on a log among a runner's other lines, and exits 0.",
+		project: singleTestsProject, arguments: []string{"explain", "run.log"},
+		files:    map[string]string{"run.log": "runner: starting\n" + strings.Join(framedLog(greenVerify), "\n") + "\n"},
+		expected: ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")),
+	})
+	add(verbCase{
+		name: "ExplainRefusesABrokenRecord", description: "explain handed a log cut off before its end line says why it is no record, and is refused, exit 2.",
+		project: singleTestsProject, arguments: []string{"explain", "cut.log"},
+		files:    map[string]string{"cut.log": strings.Join(framedLines(greenVerify), "\n") + "\n"},
+		expected: ranFramed(2, "Refused", beginOf("Explain"), singleTestsDeclaration, endOf("Refused")),
+	})
+
+	// --help.
+	add(verbCase{
+		name: "HelpRunsNothing", description: "--help says what the verb takes and exits 0, running nothing and writing no record: no generated file changes.",
+		project: generatingProject, arguments: []string{"generate", "--help"}, files: staleTree,
+		expected: verbExpected{Exit: 0, Record: nil, Files: staleTree, FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "RefusesHelpForAVerbNotHeld", description: "--help for a verb the project doesn't hold is refused like the verb itself, and its record says so, exit 2.",
+		project: singleTestsProject, arguments: []string{"measure", "--help"}, expected: refusedBeforeAnyStep("Measure"),
+	})
+	return cases
+}

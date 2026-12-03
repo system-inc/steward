@@ -1,9 +1,11 @@
-// Command generator writes the conformance suite's record fixtures from the cases in cases.go, so that the frames'
-// base64 and every end line's sha256 are computed rather than typed. Each case states its expected answer by hand,
-// never by running a reader, so a reader's mistake can't confirm itself.
+// Command generator writes the conformance suite's fixtures: the record's from the cases in cases.go, so that the
+// frames' base64 and every end line's sha256 are computed rather than typed, and the verbs' from the cases in
+// verbcases.go, each a scripted project run with a command line. Each case states its expected answer by hand,
+// never by running a reader or a steward, so an implementation's mistake can't confirm itself.
 //
-//	go run . -write   writes every case under ../record
-//	go run .          reads every case under ../record and fails on any byte that differs, or any case missing or extra
+//	go run . -write   writes every case under ../record and ../verbs
+//	go run .          reads every case under ../record and ../verbs and fails on any byte that differs, or any case
+//	                  missing or extra
 package main
 
 import (
@@ -208,29 +210,68 @@ func main() {
 	}
 }
 
-// run writes or checks every case, and returns what differed.
+// renderedCase is one case's files, by name, as the generator writes them into its own directory.
+type renderedCase struct {
+	name  string
+	files map[string][]byte
+}
+
+// run writes or checks every case of both suites, and returns what differed.
 func run(write bool) error {
-	cases := recordCases()
-	names := make([]string, 0, len(cases))
-	var drifted []string
-	for _, testCase := range cases {
-		if slices.Contains(names, testCase.name) {
-			return fmt.Errorf("case %s is named twice", testCase.name)
-		}
-		names = append(names, testCase.name)
+	var rendered []renderedCase
+	for _, testCase := range recordCases() {
 		files, renderError := render(testCase)
 		if renderError != nil {
 			return fmt.Errorf("case %s: %w", testCase.name, renderError)
 		}
-		directory := filepath.Join(recordDirectory, testCase.name)
-		for fileName, content := range files {
-			path := filepath.Join(directory, fileName)
+		rendered = append(rendered, renderedCase{name: testCase.name, files: files})
+	}
+	drifted, recordError := writeOrCheck(recordDirectory, rendered, write)
+	if recordError != nil {
+		return recordError
+	}
+
+	rendered = nil
+	for _, testCase := range verbCases() {
+		files, renderError := renderVerbCase(testCase)
+		if renderError != nil {
+			return fmt.Errorf("case %s: %w", testCase.name, renderError)
+		}
+		rendered = append(rendered, renderedCase{name: testCase.name, files: files})
+	}
+	verbsDrifted, verbsError := writeOrCheck(verbsDirectory, rendered, write)
+	if verbsError != nil {
+		return verbsError
+	}
+	drifted = append(drifted, verbsDrifted...)
+
+	if len(drifted) > 0 {
+		slices.Sort(drifted)
+		return fmt.Errorf("%d fixture files differ from the cases; run `go run . -write`:\n  %s", len(drifted),
+			strings.Join(drifted, "\n  "))
+	}
+	return nil
+}
+
+// writeOrCheck writes every case under directory, or reads each back and answers every file that differs or is
+// missing, and every directory no case names.
+func writeOrCheck(directory string, cases []renderedCase, write bool) ([]string, error) {
+	names := make([]string, 0, len(cases))
+	var drifted []string
+	for _, testCase := range cases {
+		if slices.Contains(names, testCase.name) {
+			return nil, fmt.Errorf("case %s is named twice", testCase.name)
+		}
+		names = append(names, testCase.name)
+		caseDirectory := filepath.Join(directory, testCase.name)
+		for fileName, content := range testCase.files {
+			path := filepath.Join(caseDirectory, fileName)
 			if write {
-				if makeError := os.MkdirAll(directory, 0o755); makeError != nil {
-					return makeError
+				if makeError := os.MkdirAll(caseDirectory, 0o755); makeError != nil {
+					return nil, makeError
 				}
 				if writeError := os.WriteFile(path, content, 0o644); writeError != nil {
-					return writeError
+					return nil, writeError
 				}
 				continue
 			}
@@ -240,19 +281,14 @@ func run(write bool) error {
 			}
 		}
 	}
-	entries, listError := os.ReadDir(recordDirectory)
+	entries, listError := os.ReadDir(directory)
 	if listError != nil {
-		return listError
+		return nil, listError
 	}
 	for _, entry := range entries {
 		if !slices.Contains(names, entry.Name()) {
-			drifted = append(drifted, filepath.Join(recordDirectory, entry.Name())+" (no case names it)")
+			drifted = append(drifted, filepath.Join(directory, entry.Name())+" (no case names it)")
 		}
 	}
-	if len(drifted) > 0 {
-		slices.Sort(drifted)
-		return fmt.Errorf("%d fixture files differ from cases.go; run `go run . -write`:\n  %s", len(drifted),
-			strings.Join(drifted, "\n  "))
-	}
-	return nil
+	return drifted, nil
 }
