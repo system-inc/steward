@@ -12,8 +12,9 @@
 // against the record the last run left, which it takes as an input and answers anew, never keeping it itself.
 //
 // RunTests runs a Plan's go tests as a steward's Test step: its packages, its -race runs, the packages expected to
-// rerun in a first pass, jobs side by side or in series, each package recorded as a unit as its stream says it, and the
-// first red package stopping every other go test through the one stop they share.
+// rerun in a first pass, jobs side by side or in series, each package read as a unit as its stream says it and held
+// for TestsRan.WriteUnits to write once with its why, and the first red package stopping every other go test through
+// the one stop they share.
 //
 // TrimLog keeps a test binary's test log to the lines go reads back, so a replayed result costs what go's key needs
 // and no more. go test hands a cacheable test binary `-test.testlogfile`, and the binary writes there every

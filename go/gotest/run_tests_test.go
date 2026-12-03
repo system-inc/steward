@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,25 +156,73 @@ type planRan struct {
 	stderr string
 	// output is the run's standard output whole: the record's frames and the step's own lines.
 	output string
+	// beforeUnits is the run's standard output as RunTests answered, before WriteUnits wrote a unit.
+	beforeUnits string
+	// writtenAgain is what a second WriteUnits answered.
+	writtenAgain error
 }
 
-// runPlan runs plan as the one Test step of a verify, its go tests through fake, and reads the record it wrote.
+// lockedBuffer is a buffer the run writes and a fake reads at once.
+type lockedBuffer struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (locked *lockedBuffer) Write(text []byte) (int, error) {
+	locked.mutex.Lock()
+	defer locked.mutex.Unlock()
+	return locked.buffer.Write(text)
+}
+
+func (locked *lockedBuffer) String() string {
+	locked.mutex.Lock()
+	defer locked.mutex.Unlock()
+	return locked.buffer.String()
+}
+
+// planOptions are what runPlanWith runs a plan with beyond runPlan: explain answers the report its units are written
+// with, nil writing them with none, and output takes its standard output, so a fake can read it as the run goes.
+type planOptions struct {
+	explain func(ran TestsRan) *RerunReport
+	output  *lockedBuffer
+}
+
+// runPlan runs plan as the one Test step of a verify, its go tests through fake, writes its units with no report, and
+// reads the record it wrote.
 func runPlan(t *testing.T, plan Plan, fake *fakeTestGo) planRan {
 	t.Helper()
+	return runPlanWith(t, plan, fake, planOptions{})
+}
+
+// runPlanWith is runPlan with options: the step writes the units RunTests held with the report options.explain
+// answers, then asks to write them again, and reads the record it wrote.
+func runPlanWith(t *testing.T, plan Plan, fake *fakeTestGo, options planOptions) planRan {
+	t.Helper()
 	result := planRan{}
+	standardOutput := options.output
+	if standardOutput == nil {
+		standardOutput = &lockedBuffer{}
+	}
 	project := steward.Project{Name: "fixture", Verify: &steward.Verb{Steps: []steward.Step{{
 		Name:  "Tests",
 		Phase: record.PhaseTest,
 		Run: func(stepContext *steward.Context) error {
 			result.ran, result.err = RunTests(stepContext, plan)
-			return result.err
+			result.beforeUnits = standardOutput.String()
+			var report *RerunReport
+			if options.explain != nil {
+				report = options.explain(result.ran)
+			}
+			written := result.ran.WriteUnits(stepContext, report)
+			result.writtenAgain = result.ran.WriteUnits(stepContext, report)
+			return errors.Join(result.err, written)
 		},
 	}}}}
 	var ticks atomic.Int64
 	start := time.Date(2026, time.December, 3, 12, 0, 0, 0, time.UTC)
-	var standardOutput, standardError bytes.Buffer
+	var standardError bytes.Buffer
 	result.exit = steward.Run(project, []string{"verify"}, steward.Environment{
-		StandardOutput:   &standardOutput,
+		StandardOutput:   standardOutput,
 		StandardError:    &standardError,
 		Variables:        map[string]string{},
 		WorkingDirectory: t.TempDir(),
@@ -181,13 +230,48 @@ func runPlan(t *testing.T, plan Plan, fake *fakeTestGo) planRan {
 		Tools:            fake.runner(),
 	})
 	result.output = standardOutput.String()
-	read, readError := record.ReadLog(&standardOutput, record.ReadOptions{Exit: new(result.exit)})
+	read, readError := record.ReadLog(strings.NewReader(result.output), record.ReadOptions{Exit: new(result.exit)})
 	if readError != nil || read.Answer != record.AnswerRead {
-		t.Fatalf("the record doesn't read: %v %v\n%s", readError, read.Refusal, standardOutput.String())
+		t.Fatalf("the record doesn't read: %v %v\n%s", readError, read.Refusal, result.output)
 	}
 	result.record = read
 	result.stderr = standardError.String()
 	return result
+}
+
+// everyRunExplained is a report that names every package of ran's units as rerun in every one of its runs, each
+// cause saying its run and package, so a unit's Why says which Rerun it was matched to.
+func everyRunExplained(ran TestsRan) *RerunReport {
+	report := &RerunReport{}
+	for index := range ran.Runs {
+		for _, unit := range ran.Units {
+			report.Reruns = append(report.Reruns, Rerun{Run: index, Package: unit.Package,
+				Cause: fmt.Sprintf("run %d of %s", index, unit.Package)})
+		}
+	}
+	return report
+}
+
+// runHolding is the index of the run whose stream holds text, which a test names its run by from what it printed.
+func (result planRan) runHolding(text string) int {
+	return slices.IndexFunc(result.ran.Runs, func(run TestRun) bool { return strings.Contains(string(run.Stream), text) })
+}
+
+// whys are the record's units, each its name, the shard it ran as, its outcome and its Why, `-` for none, in name
+// order.
+func (result planRan) whys() []string {
+	whys := []string{}
+	for _, read := range result.record.Objects {
+		if unit, isUnit := read.Object.(record.UnitEnded); isUnit {
+			why := "-"
+			if unit.Why != nil {
+				why = *unit.Why
+			}
+			whys = append(whys, unit.Name+shardSaid(unit)+" "+string(unit.Outcome)+" | "+why)
+		}
+	}
+	slices.Sort(whys)
+	return whys
 }
 
 // units are the record's units, each its name, the shard it ran as when it ran as one, and its outcome, in name
@@ -196,11 +280,7 @@ func (result planRan) units() []string {
 	units := []string{}
 	for _, read := range result.record.Objects {
 		if unit, isUnit := read.Object.(record.UnitEnded); isUnit {
-			shard := ""
-			if unit.Shard != nil {
-				shard = fmt.Sprintf(" shard %d of %d", unit.Shard.Index, unit.Shard.Of)
-			}
-			units = append(units, unit.Name+shard+" "+string(unit.Outcome))
+			units = append(units, unit.Name+shardSaid(unit)+" "+string(unit.Outcome))
 		}
 	}
 	slices.Sort(units)
@@ -513,6 +593,104 @@ func TestAGoTestThatFailsUnsaidIsARed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAUnitGetsTheWhyOfItsOwnRunAndPackage writes the units of a run in series, alpha passing and beta failing in
+// one go test, with a report naming every package as rerun in every run: each unit that ran gets the Why of its own
+// run and package, and racy's race run, which beta's red stopped before it started, is Skipped with none.
+func TestAUnitGetsTheWhyOfItsOwnRunAndPackage(t *testing.T) {
+	t.Parallel()
+	fake := &fakeTestGo{answer: func(arguments []string) fakeAnswer {
+		if isRace(arguments) {
+			return fakeAnswer{stream: streamOf(t, "race.jsonl", racyPackage), exit: 1}
+		}
+		return fakeAnswer{stream: streamOf(t, "plain.jsonl", alphaPackage, betaPackage), exit: 1}
+	}}
+	result := runPlanWith(t, Plan{
+		Module:   fixtureModule,
+		Packages: []string{alphaPackage, betaPackage},
+		Races:    []RaceToken{{Package: racyPackage}},
+	}, fake, planOptions{explain: everyRunExplained})
+	expectEqual(t, "the units and their whys", result.whys(), []string{
+		alphaPackage + " Passed | run 0 of " + alphaPackage,
+		betaPackage + " Failed | run 0 of " + betaPackage,
+		racyPackage + " -race Skipped | -",
+	})
+	runs := []string{}
+	for _, unit := range result.ran.Units {
+		runs = append(runs, fmt.Sprintf("%s %d %s", unit.Unit.Name, unit.Run, unit.Package))
+	}
+	expectEqual(t, "the units' runs and packages", runs, []string{
+		alphaPackage + " 0 " + alphaPackage,
+		betaPackage + " 0 " + betaPackage,
+		racyPackage + " -race -1 " + racyPackage,
+	})
+}
+
+// TestUnitsAreWrittenOnceAndOnlyByWriteUnits runs alpha and empty, then alpha's race run, in series. Each package is
+// said on the step's standard output as it reports, before the next go test starts, and no unit is in the record
+// until WriteUnits writes them, after RunTests answered. A second WriteUnits writes nothing and says why, and with no
+// report no unit has a Why.
+func TestUnitsAreWrittenOnceAndOnlyByWriteUnits(t *testing.T) {
+	t.Parallel()
+	output := &lockedBuffer{}
+	var raceStarted string
+	fake := &fakeTestGo{answer: func(arguments []string) fakeAnswer {
+		if isRace(arguments) {
+			raceStarted = output.String()
+		}
+		packages := []string{}
+		for _, argument := range arguments {
+			if strings.HasPrefix(argument, fixtureModule) {
+				packages = append(packages, argument)
+			}
+		}
+		return fakeAnswer{stream: streamOf(t, "plain.jsonl", packages...)}
+	}}
+	result := runPlanWith(t, Plan{
+		Packages: []string{alphaPackage, emptyPackage},
+		Races:    []RaceToken{{Package: alphaPackage}},
+	}, fake, planOptions{output: output})
+	for _, line := range []string{"gotest: " + alphaPackage + " Passed in ", "gotest: " + emptyPackage + " Skipped in "} {
+		if !strings.Contains(raceStarted, line) {
+			t.Errorf("the standard output didn't say %q before the race run started:\n%s", line, raceStarted)
+		}
+	}
+	if line := "gotest: " + alphaPackage + " -race Passed in "; !strings.Contains(result.beforeUnits, line) {
+		t.Errorf("the standard output didn't say %q before RunTests answered:\n%s", line, result.beforeUnits)
+	}
+	// The objects RunTests' step wrote before WriteUnits are the frames its standard output held then.
+	writtenBefore := 0
+	for line := range strings.SplitSeq(result.beforeUnits, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 1 && fields[0] == "steward-record:" {
+			if number, numberError := strconv.Atoi(fields[1]); numberError == nil {
+				writtenBefore = max(writtenBefore, number)
+			}
+		}
+	}
+	units := 0
+	for _, read := range result.record.Objects {
+		if _, isUnit := read.Object.(record.UnitEnded); isUnit {
+			units++
+			if read.Number <= writtenBefore {
+				t.Errorf("unit %d of the record was written before WriteUnits, by the %d objects before it", read.Number,
+					writtenBefore)
+			}
+		}
+	}
+	if writtenBefore == 0 || units != len(result.ran.Units) || units != 3 {
+		t.Errorf("the record holds %d units after %d objects, want the 3 RunTests held after at least one", units,
+			writtenBefore)
+	}
+	if !errors.Is(result.writtenAgain, ErrUnitsWritten) {
+		t.Errorf("the second WriteUnits answered %v, want ErrUnitsWritten", result.writtenAgain)
+	}
+	expectEqual(t, "the units and their whys", result.whys(), []string{
+		alphaPackage + " -race Passed | -",
+		alphaPackage + " Passed | -",
+		emptyPackage + " Skipped | -",
+	})
 }
 
 // TestThePlanLaysOutItsPasses lays a plan out: the first pass of the packages and race tokens First names, then the
