@@ -1,0 +1,258 @@
+// Command generator writes the conformance suite's record fixtures from the cases in cases.go, so that the frames'
+// base64 and every end line's sha256 are computed rather than typed. Each case states its expected answer by hand,
+// never by running a reader, so a reader's mistake can't confirm itself.
+//
+//	go run . -write   writes every case under ../record
+//	go run .          reads every case under ../record and fails on any byte that differs, or any case missing or extra
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// recordDirectory is where the record cases live, relative to this program's own directory.
+const recordDirectory = "../record"
+
+// framePrefix and endPrefix open a frame line and the end line (contract/Record.md, On a log: frames).
+const (
+	framePrefix = "steward-record: "
+	endPrefix   = "steward-record-end: "
+)
+
+// pieceBytesMost is how many of an object's bytes one frame carries when a case doesn't choose: base64 of it, with
+// the prefix and three numbers, stays under the contract's 16,384-byte line.
+const pieceBytesMost = 12000
+
+// testCase is one fixture: its input, in a log's frames or a file's plain lines, the exit code and declaration a
+// reader is handed, and the answer it must give.
+type testCase struct {
+	name        string
+	description string
+	// lines is a log's whole text, one entry a line, for a case read as a log. Exactly one of lines, fileObjects and
+	// fileText.
+	lines []string
+	// fileObjects is a file's objects, one JSON text each, for a case read as a file.
+	fileObjects []string
+	// fileText is a file's whole text, for a case read as a file whose text isn't its objects each followed by a
+	// newline.
+	fileText string
+	// exit is the exit code the reader is handed, or nil when it's handed none.
+	exit *int
+	// declaration is the events declaration the reader is handed, or nil when it's handed none.
+	declaration map[string]map[string]string
+	expected    any
+}
+
+// caseFile is what case.json holds: what a reader is handed besides the input.
+type caseFile struct {
+	Description string                       `json:"description"`
+	Form        string                       `json:"form"`
+	Exit        *int                         `json:"exit,omitempty"`
+	Declaration map[string]map[string]string `json:"declaration,omitempty"`
+}
+
+// readAnswer is a reader's answer when the record reads (contract/Record.md, Reading).
+type readAnswer struct {
+	Answer  string            `json:"answer"`
+	Outcome string            `json:"outcome"`
+	Notes   []note            `json:"notes"`
+	Objects []json.RawMessage `json:"objects"`
+}
+
+// note is one note of a read record, with the step it names when it names one.
+type note struct {
+	Note string `json:"note"`
+	Step string `json:"step,omitempty"`
+}
+
+// refusedAnswer is a reader's answer when there is no record: the reason, where it was found, and how many objects
+// were read before it.
+type refusedAnswer struct {
+	Answer string `json:"answer"`
+	Reason string `json:"reason"`
+	Line   int    `json:"line,omitempty"`
+	Object int    `json:"object,omitempty"`
+	Field  string `json:"field,omitempty"`
+	Early  int    `json:"early"`
+}
+
+// read is the answer for a record that reads, its objects the case's own texts.
+func read(outcome string, objects []string, notes ...note) readAnswer {
+	raw := make([]json.RawMessage, len(objects))
+	for index, text := range objects {
+		raw[index] = json.RawMessage(text)
+	}
+	if notes == nil {
+		notes = []note{}
+	}
+	return readAnswer{Answer: "Read", Outcome: outcome, Notes: notes, Objects: raw}
+}
+
+// refusedAtLine is the answer for a refusal about frames, found on a log's line.
+func refusedAtLine(reason string, line int, early int) refusedAnswer {
+	return refusedAnswer{Answer: "Refused", Reason: reason, Line: line, Early: early}
+}
+
+// refusedAtObject is the answer for a refusal about an object and, where it names one, its field.
+func refusedAtObject(reason string, object int, field string) refusedAnswer {
+	return refusedAnswer{Answer: "Refused", Reason: reason, Object: object, Field: field, Early: object - 1}
+}
+
+// exitCode is a case's exit, as a pointer so that a case without one says nil.
+func exitCode(code int) *int {
+	return &code
+}
+
+// frames cuts one object's text into pieces of at most pieceBytes bytes and prints each as a frame line.
+func frames(object int, text string, pieceBytes int) []string {
+	data := []byte(text)
+	pieces := (len(data) + pieceBytes - 1) / pieceBytes
+	lines := make([]string, 0, pieces)
+	for piece := range pieces {
+		start := piece * pieceBytes
+		end := min(start+pieceBytes, len(data))
+		lines = append(lines, fmt.Sprintf("%s%d %d/%d %s", framePrefix, object, piece+1, pieces,
+			base64.StdEncoding.EncodeToString(data[start:end])))
+	}
+	return lines
+}
+
+// wholeRecord is every object's text, each followed by a newline: what the end line's sha256 is of.
+func wholeRecord(objects []string) string {
+	var builder strings.Builder
+	for _, text := range objects {
+		builder.WriteString(text)
+		builder.WriteString("\n")
+	}
+	return builder.String()
+}
+
+// endLine closes objects with their count and the sha256 of the whole record.
+func endLine(objects []string) string {
+	sum := sha256.Sum256([]byte(wholeRecord(objects)))
+	return fmt.Sprintf("%s%d %s", endPrefix, len(objects), hex.EncodeToString(sum[:]))
+}
+
+// framedLines prints every object in frames of the default size, without the end line.
+func framedLines(objects []string) []string {
+	var lines []string
+	for index, text := range objects {
+		lines = append(lines, frames(index+1, text, pieceBytesMost)...)
+	}
+	return lines
+}
+
+// framedLog is a whole log for objects: every frame, then the end line.
+func framedLog(objects []string) []string {
+	return append(framedLines(objects), endLine(objects))
+}
+
+// render is a case's files, by name, as the generator writes them.
+func render(testCase testCase) (map[string][]byte, error) {
+	files := map[string][]byte{}
+	form := "Log"
+	switch {
+	case testCase.fileObjects != nil:
+		form = "File"
+		files["input.jsonl"] = []byte(wholeRecord(testCase.fileObjects))
+	case testCase.fileText != "":
+		form = "File"
+		files["input.jsonl"] = []byte(testCase.fileText)
+	default:
+		files["input.log"] = []byte(strings.Join(testCase.lines, "\n") + "\n")
+	}
+	caseJson, caseError := indentedJson(caseFile{
+		Description: testCase.description, Form: form, Exit: testCase.exit, Declaration: testCase.declaration,
+	})
+	if caseError != nil {
+		return nil, caseError
+	}
+	files["case.json"] = caseJson
+	expectedJson, expectedError := indentedJson(testCase.expected)
+	if expectedError != nil {
+		return nil, expectedError
+	}
+	files["expected.json"] = expectedJson
+	return files, nil
+}
+
+// indentedJson is value as JSON indented by four spaces, ending with a newline, with no HTML escaping, so the
+// fixtures read as their texts do.
+func indentedJson(value any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "    ")
+	if encodeError := encoder.Encode(value); encodeError != nil {
+		return nil, encodeError
+	}
+	return buffer.Bytes(), nil
+}
+
+func main() {
+	write := flag.Bool("write", false, "write every case rather than check them")
+	flag.Parse()
+	if checkError := run(*write); checkError != nil {
+		fmt.Fprintln(os.Stderr, "generator:", checkError)
+		os.Exit(1)
+	}
+}
+
+// run writes or checks every case, and returns what differed.
+func run(write bool) error {
+	cases := recordCases()
+	names := make([]string, 0, len(cases))
+	var drifted []string
+	for _, testCase := range cases {
+		if slices.Contains(names, testCase.name) {
+			return fmt.Errorf("case %s is named twice", testCase.name)
+		}
+		names = append(names, testCase.name)
+		files, renderError := render(testCase)
+		if renderError != nil {
+			return fmt.Errorf("case %s: %w", testCase.name, renderError)
+		}
+		directory := filepath.Join(recordDirectory, testCase.name)
+		for fileName, content := range files {
+			path := filepath.Join(directory, fileName)
+			if write {
+				if makeError := os.MkdirAll(directory, 0o755); makeError != nil {
+					return makeError
+				}
+				if writeError := os.WriteFile(path, content, 0o644); writeError != nil {
+					return writeError
+				}
+				continue
+			}
+			onDisk, readError := os.ReadFile(path)
+			if readError != nil || !bytes.Equal(onDisk, content) {
+				drifted = append(drifted, path)
+			}
+		}
+	}
+	entries, listError := os.ReadDir(recordDirectory)
+	if listError != nil {
+		return listError
+	}
+	for _, entry := range entries {
+		if !slices.Contains(names, entry.Name()) {
+			drifted = append(drifted, filepath.Join(recordDirectory, entry.Name())+" (no case names it)")
+		}
+	}
+	if len(drifted) > 0 {
+		slices.Sort(drifted)
+		return fmt.Errorf("%d fixture files differ from cases.go; run `go run . -write`:\n  %s", len(drifted),
+			strings.Join(drifted, "\n  "))
+	}
+	return nil
+}
