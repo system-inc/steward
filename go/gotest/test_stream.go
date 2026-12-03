@@ -1,0 +1,105 @@
+package gotest
+
+import (
+	"slices"
+	"strings"
+)
+
+// testEvent is one line of `go test -json` (go doc test2json), with the fields RunTests reads.
+type testEvent struct {
+	Action  string
+	Package string
+	Test    string
+	Output  string
+	// Elapsed is a pass's or a fail's seconds: a package's is its test binary's run, its compile not counted.
+	Elapsed float64
+	// ImportPath names the package a build-output or build-fail line is about, and FailedBuild, on a package's fail,
+	// the package whose build failed it, as ImportPath names it.
+	ImportPath  string
+	FailedBuild string
+}
+
+// timeoutPanic opens what a test binary prints when go test's -timeout ends it (testing's own words).
+const timeoutPanic = "panic: test timed out after "
+
+// raceReportStart and raceReportRule are the race detector's words opening each report it prints, and the rule
+// around it.
+const (
+	raceReportStart = "WARNING: DATA RACE"
+	raceReportRule  = "=================="
+)
+
+// packageReport is what one package has said in a stream so far, kept until it reports, for the Failures of a
+// package that failed.
+type packageReport struct {
+	// testOutput is each test's own lines, by its whole name, the frames that announce a test left out.
+	testOutput map[string][]string
+	// failedTests are the tests that failed, subtests among them, in the order they failed.
+	failedTests []string
+	// output is the package's lines said outside any test.
+	output []string
+	// replayed is whether the package's result was replayed from Go's test cache, as its own output says.
+	replayed bool
+	// timeout is everything the package printed from its timeout's panic on: the tests still running and every
+	// goroutine's stack. test2json gives that text to whichever test it was framing, which then never ends, so it is
+	// kept as the package's.
+	timeout []string
+	// races counts the race reports the package printed, and firstRace is the first whole: test2json gives a report
+	// to whichever test it was framing, often one that passed, so a report is read from the stream itself.
+	races      int
+	firstRace  []string
+	insideRace bool
+}
+
+// read takes one output event of the package into its report.
+func (report *packageReport) read(event testEvent) {
+	line := strings.TrimRight(event.Output, "\n")
+	text := strings.TrimSpace(line)
+	if slices.Contains(strings.Fields(text), "(cached)") && event.Test == "" {
+		report.replayed = true
+	}
+	switch {
+	case text == raceReportStart:
+		report.races++
+		report.insideRace = true
+		if report.races == 1 {
+			report.firstRace = []string{raceReportRule, line}
+		}
+	case report.insideRace && text == raceReportRule:
+		report.insideRace = false
+		if report.races == 1 {
+			report.firstRace = append(report.firstRace, line)
+		}
+	case report.insideRace && report.races == 1:
+		report.firstRace = append(report.firstRace, line)
+	}
+	if len(report.timeout) > 0 || strings.HasPrefix(text, timeoutPanic) {
+		report.timeout = append(report.timeout, line)
+		return
+	}
+	if strings.HasPrefix(line, "=== ") {
+		return
+	}
+	if event.Test == "" {
+		report.output = append(report.output, line)
+		return
+	}
+	if report.testOutput == nil {
+		report.testOutput = map[string][]string{}
+	}
+	report.testOutput[event.Test] = append(report.testOutput[event.Test], line)
+}
+
+// failedLeaves are the failed tests none of whose subtests failed, the ones to rerun: a test fails when a subtest of
+// it does, and the subtest is the one that says why.
+func (report *packageReport) failedLeaves() []string {
+	leaves := []string{}
+	for _, failed := range report.failedTests {
+		if !slices.ContainsFunc(report.failedTests, func(other string) bool {
+			return strings.HasPrefix(other, failed+"/")
+		}) {
+			leaves = append(leaves, failed)
+		}
+	}
+	return leaves
+}
