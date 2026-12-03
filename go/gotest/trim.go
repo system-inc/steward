@@ -1,4 +1,11 @@
-// Package gotest helps a Go project's tests replay from Go's test cache quickly.
+// Package gotest helps a Go project's tests replay from Go's test cache quickly, and only when nothing they judge has
+// changed.
+//
+// Go keys a test's cached result on what the test process itself opened, statted and read of its environment. A test
+// that starts a go build or go list child reads files through that child, which Go never sees, so an edit only the
+// child reads would replay a stale pass. RecordBuildInputs reads in the test's own process what a build the test
+// starts reads, ReopenListing what a go list child read, and OwnCacheEnvironment, IsolateCache and SetOwnCache give the
+// go commands a test starts a cache of the test's own.
 //
 // TrimLog keeps a test binary's test log to the lines go reads back, so a replayed result costs what go's key needs
 // and no more. go test hands a cacheable test binary `-test.testlogfile`, and the binary writes there every
