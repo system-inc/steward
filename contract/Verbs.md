@@ -1,0 +1,102 @@
+# The verbs
+
+A steward is a project's own command for its own work, never shipped to its users, always built from the checkout it judges. It answers five questions, the same way in every project and every language:
+
+```
+steward verify      is this change good?
+steward measure     how fast is it, on the project's named reference?
+steward release     build, sign, package, publish
+steward generate    rebuild everything derived, then fail on drift
+steward explain     what this project checks and needs; a record in plain words
+```
+
+A steward knows its project and nothing about where it runs. A terminal, a continuous integration service and a merge queue run the same verb with the same arguments and read the same record (Record.md). How the command is spelled is the project's: `go run ./command/steward verify` in a Go module, `pnpm steward verify` in a TypeScript package. What it does is this contract.
+
+## Every verb
+
+### Arguments
+
+Run with no arguments, a verb does its whole job. A project may add flags of its own to a verb (verify's quick tier, say), and none of them may be needed to do the whole job. Every verb takes:
+
+- `--record <destination>`: where the record goes. `Log` prints it framed on standard output (Record.md, On a log). A path writes it as plain JSON lines to that file, replacing it. With no `--record`, the record is printed framed when standard output isn't a terminal, and kept back when it is, so a runner always gets it and a person's terminal isn't filled with frames.
+- `--help`: what the verb does and every flag it takes, then exit 0, running nothing.
+
+An argument the verb doesn't know is refused (exit 2), naming it, never ignored.
+
+### Inputs
+
+A runner hands a steward what it knows through these variables, and through nothing else. Each is optional; a steward reads only what its verb needs, and says in its declaration (explain) which it reads.
+
+| variable | holds |
+|---|---|
+| `STEWARD_EVENT` | why it runs: `Land` (judge a candidate before it lands), `Fill` (judge the base itself, to warm what's kept), `Push` (after a change landed), `Ask` (asked by hand). Absent means `Ask`. |
+| `STEWARD_CANDIDATE` | the full commit to judge, when it isn't the checkout's own `HEAD`: a merge the runner made, laid beside the checkout. |
+| `STEWARD_HISTORY` | a directory holding a git repository with the candidate's history, read only. |
+| `STEWARD_TASK` | the task the change finishes, for a landing's message. |
+| `STEWARD_BASELINE` | base64 of the JSON the last `Baseline` object held (Record.md), from the run that last landed on the base. Empty means there's none, and a steward says so rather than comparing with nothing. |
+| `STEWARD_CACHE` | a directory the steward may keep across runs on this machine. Absent means nothing is kept, and the run is as correct, only slower. |
+
+A variable that is set but can't be read as its grammar says (an event outside the set, a commit that isn't 40 hex, a baseline that isn't base64 JSON, a directory that isn't one) is refused (exit 2), naming it. It is never read as unset. A project's own facts (a toolchain's root, a laid dependency set) come in variables the project names itself, declared the same way.
+
+### Exit codes
+
+| code | outcome | means |
+|---|---|---|
+| 0 | `Passed` | the verb did its whole job and the project is good by it |
+| 1 | `Failed` | the verb ran and the project is not good by it: a step failed, a measurement regressed past its bound, generated files drifted, a publish failed |
+| 2 | `Refused` | the verb didn't judge anything: an argument or input it couldn't read, a toolchain it needs isn't there. It says why in words. |
+| 75 | `NotNow` | the machine can't run it now (held, not quiet), and the same run may pass later. sysexits' `EX_TEMPFAIL`. |
+| 124 | `TimedOut` | the verb's own deadline passed. coreutils timeout's code. |
+
+Only 0 is good. Every other code, including one not listed here, reads as not good. The record's `End.outcome` names the same outcome as the exit; where they disagree, the exit wins and the reader says so.
+
+### Fail closed
+
+- A step that didn't run is `Skipped`, never `Passed`. A skipped step is recorded with its `StepEnded`, so the record shows what wasn't judged.
+- A fact the steward couldn't read is absent, never a default. A measurement not taken is `Unchanged` or `NotQuiet`, said, never last time's number.
+- A step whose verdict is replayed from a kept one names it `Replayed`, and replays only when every input the verdict depends on is the same.
+- A record that doesn't read whole is no record, and the reader says why.
+
+### Steps and their order
+
+A verb's work is a sequence of steps, each with its project's own name and a phase from the closed set (Record.md, StepStarted). Steps run in phase order, `Prepare`, `Preflight`, `Build`, `Check`, `Test`, `Measure`, `Package`, `Publish`, `Deploy`, skipping phases a verb doesn't use. Within a phase the project orders its own steps.
+
+**Fail fast.** The first failed step ends the verb. Every step after it is recorded `Skipped`. The cheapest refusals go first (`Preflight`), so a change that can't pass learns it in seconds.
+
+**Measure last.** Measurement runs after every other step has passed, never before, so a red run pays nothing for a number it doesn't need, and a number is only ever taken of a change that is otherwise good.
+
+### Output
+
+Standard output carries one line per step as it ends, its name, outcome and seconds, then the record's frames when they go to the log. Standard error carries what the step's tools said, so a person reading the log sees why. Every text a steward prints holds paths relative to the project's root, never the machine's own paths.
+
+## The five
+
+### verify
+
+Is this change good? Judges the checkout, or `STEWARD_CANDIDATE` when it's set, through every step the project names: `Preflight`, `Build`, `Check`, `Test`, and `Measure` last, where the project measures on verify. Prints `UnitEnded` for each unit a step ran or replayed, `Finding` for what a check reported, and a `Failure` before every failed step.
+
+On a `Land` event whose every step passed, it may print one `Landing` object: the tree to land in place of the candidate and its message, when the project changes what lands. It commits and pushes nothing itself.
+
+On a `Fill` event it judges the base as it would a candidate, keeps what it warms in `STEWARD_CACHE`, measures nothing and prints no `Landing`.
+
+### measure
+
+How fast is it? Measures the project on its named reference: a machine and a commit the project names, so numbers compare across runs. Runs only on a quiet machine, and exits 75 when it can't get one. Prints a `Metric` for each measurement and one `Baseline` holding what the next run compares against. Each metric is compared by name against `STEWARD_BASELINE`; the project declares, per metric, whether a change past a bound fails the run.
+
+### release
+
+Build, sign, package, publish. Its steps are `Build`, `Package` and `Publish`, and it prints an `Artifact` for each thing it makes, with its sha256, and for each thing it publishes, with where. Publishing can't be taken back, so release refuses (exit 2) before any step unless the version it publishes is named and the commit is the one that version names. `--dry-run` does every step but `Publish`, recorded `Skipped`.
+
+### generate
+
+Rebuild everything derived from the project's sources, then fail on drift. Writes every generated file in place, prints a `Finding` (rule `Generated`) for each file whose bytes changed, and exits 1 if any did, 0 if none did. Run by hand, it fixes the tree and says what to commit. Run by a runner on a clean checkout, a drift fails the change.
+
+### explain
+
+What does this project check, and what does it need? With no argument, prints the project's declaration: the verbs it holds, each verb's steps with their phases, the toolchains and versions it needs, the inputs it reads, the metrics it measures and the events it declares. Its record holds one `Declaration` object (Record.md) between `Begin` and `End`.
+
+With a record as its argument (a file, or a log holding frames), it reads the record by this contract and says it in plain words: what ran, what failed and why, what was measured, and the command that reruns each failure locally where the record names one. It exits 0 when the record reads whole and 2 when it doesn't, saying why.
+
+## Versions
+
+This is contract version 1. A change to it lands with its fixtures in `conformance/` and every implementation in the same pull request. A change a reader of version 1 would misread raises the version, and a reader refuses a version it doesn't know.
