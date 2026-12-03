@@ -26,10 +26,10 @@ One directory per case, each a rule of contract/Verbs.md, run against a project 
 - `expected.json`: what the run must leave.
   - `exit` is its exit code.
   - `record` is the reader's answer, in record/'s shape, for the record the run wrote: read from the file when `--record <path>` names one, otherwise from standard output as a log, handed the run's exit. It is `null` when the run wrote none.
-  - `files`, when present, is every file in the working directory after the run, by relative path.
+  - `files` is every file in the working directory after the run, by relative path. It is present whenever the case lays files or expects any, and `{}` says the directory is empty after the run. Absent, the case doesn't compare the directory.
   - `framesOnStandardOutput` says whether any line of standard output is a frame or an end line.
 
-An implementation's test builds the project from the script, runs the verb with exactly that command line and environment, and compares. Every `seconds` field, at any depth, is taken out of both sides first, since times differ from machine to machine. In `expected.json`, the text `<any>` matches any text that isn't empty, and is used only for wording the contract leaves to the implementation: an End's reason, a Finding's message for a generated file, and a Failure the implementation writes in its own words. Everything else must match exactly, and each implementation checks that it ran as many cases as there are directories.
+An implementation's test builds the project from the script, runs the verb with exactly that command line and environment, and compares. Two things belong to the machine rather than the contract, and are taken out of both sides first: every `Machine` object, whose values are read from the machine the run happens on, so an implementation may write one or not; and every `seconds` field, at any depth, since times differ from machine to machine. In `expected.json`, the text `<any>` matches any text that isn't empty, and is used only for wording the contract leaves to the implementation: an End's reason, a Finding's message for a generated file, and a Failure the implementation writes in its own words. Everything else must match exactly, and each implementation checks that it ran as many cases as there are directories.
 
 ## generator/
 

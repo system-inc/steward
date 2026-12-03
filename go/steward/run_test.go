@@ -772,3 +772,53 @@ func TestBaselineMustBeJSON(t *testing.T) {
 	}
 	readLog(t, result)
 }
+
+// TestBeginNamesTheCommit names the runner's candidate as the commit judged when it sets one, and otherwise
+// the checkout's HEAD, read from git's own files, laid here by hand; absent when neither can be read.
+func TestBeginNamesTheCommit(t *testing.T) {
+	t.Parallel()
+	headCommit := strings.Repeat("ab", 20)
+	cases := []struct {
+		name      string
+		files     map[string]string
+		variables map[string]string
+		want      *string
+	}{
+		{name: "LooseBranch", files: map[string]string{".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": headCommit + "\n"}, want: new(headCommit)},
+		{name: "PackedBranch", files: map[string]string{
+			".git/HEAD":        "ref: refs/heads/main\n",
+			".git/packed-refs": "# pack-refs with: peeled fully-peeled sorted\n" + strings.Repeat("cd", 20) + " refs/heads/other\n" + headCommit + " refs/heads/main\n",
+		}, want: new(headCommit)},
+		{name: "Detached", files: map[string]string{".git/HEAD": headCommit + "\n"}, want: new(headCommit)},
+		{name: "LinkedWorktree", files: map[string]string{
+			".git":                                "gitdir: repository/worktrees/side\n",
+			"repository/worktrees/side/HEAD":      "ref: refs/heads/side\n",
+			"repository/worktrees/side/commondir": "../..\n",
+			"repository/refs/heads/side":          headCommit + "\n",
+		}, want: new(headCommit)},
+		{name: "BranchWithoutACommit", files: map[string]string{".git/HEAD": "ref: refs/heads/main\n"}},
+		{name: "NotACheckout"},
+		{name: "CandidateOverHead", files: map[string]string{".git/HEAD": headCommit + "\n"}, variables: map[string]string{"STEWARD_CANDIDATE": exampleCommit}, want: new(exampleCommit)},
+	}
+	for _, given := range cases {
+		t.Run(given.name, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			for path, content := range given.files {
+				full := filepath.Join(directory, filepath.FromSlash(path))
+				if failure := os.MkdirAll(filepath.Dir(full), 0o755); failure != nil {
+					t.Fatal(failure)
+				}
+				if failure := os.WriteFile(full, []byte(content), 0o644); failure != nil {
+					t.Fatal(failure)
+				}
+			}
+			result := runVerb(t, verifyProject(step(&journal{}, "Tests", record.PhaseTest, nil)), setup{arguments: []string{"verify"}, directory: directory, variables: given.variables})
+			expectExit(t, result, 0)
+			begin := readLog(t, result).Objects[0].Object.(record.Begin)
+			if (begin.Commit == nil) != (given.want == nil) || (begin.Commit != nil && *begin.Commit != *given.want) {
+				t.Errorf("Begin names the commit %v, want %v", begin.Commit, given.want)
+			}
+		})
+	}
+}

@@ -98,6 +98,11 @@ func parseArguments(project Project, arguments []string) invocation {
 	}
 	if arguments[0] == "--"+flagHelp {
 		parsed.help = true
+		// With no verb there is nothing for another argument to belong to, and help that passed over it
+		// would tell a person it was taken.
+		if len(arguments) > 1 {
+			parsed.verbProblem = fmt.Errorf("--help with no verb takes nothing beside it, and was given %q; name the verb first, as steward <verb> --help", arguments[1])
+		}
 		return parsed
 	}
 	parsed.word = arguments[0]
@@ -187,8 +192,9 @@ func parseArguments(project Project, arguments []string) invocation {
 		}
 		parsed.flags[name] = value
 	}
-	// Publishing can't be taken back, so release names the version it publishes before any step runs.
-	if parsed.verb == record.VerbRelease && parsed.held != nil {
+	// Publishing can't be taken back, so release names the version it publishes before any step runs. Asking
+	// for help runs no step, and needs no version.
+	if parsed.verb == record.VerbRelease && parsed.held != nil && !parsed.help {
 		if _, given := parsed.flags[flagVersion]; !given {
 			refuse(errors.New("release needs --version, naming the version it publishes"))
 		}

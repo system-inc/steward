@@ -19,9 +19,9 @@ A steward knows its project and nothing about where it runs. A terminal, a conti
 Run with no arguments, a verb does its whole job. A project may add flags of its own to a verb (verify's quick tier, say), and none of them may be needed to do the whole job. Every verb takes:
 
 - `--record <destination>`: where the record goes. `Log` prints it framed on standard output (Record.md, On a log). A path writes it as plain JSON lines to that file, replacing it. With no `--record`, the record is printed framed when standard output isn't a terminal, and kept back when it is, so a runner always gets it and a person's terminal isn't filled with frames.
-- `--help`: what the verb does and every flag it takes, then exit 0, running nothing.
+- `--help`: what the verb does and every flag it takes, then exit 0, running nothing and writing no record. Given with no verb (`steward --help`), it says each verb the project holds, the same way.
 
-An argument the verb doesn't know, a verb the project doesn't hold, and a flag that takes a value given none (`--record` alone) are refused (exit 2), naming them, never ignored or defaulted.
+An argument the verb doesn't know, a verb the project doesn't hold, and a flag that takes a value given none (`--record` alone) are refused (exit 2), naming them, never ignored or defaulted. Beside `--help` they are refused the same way, since help that passed over an argument would tell a person it was taken.
 
 ### Inputs
 
@@ -54,7 +54,7 @@ Only 0 is good. Every other code, including one not listed here, reads as not go
 
 ### When a run judges nothing
 
-A run that is refused, held for later or out of time still writes its record, so a runner reads why rather than guessing from silence: `Begin` (and, for `explain`, its `Declaration`), the steps as far as they went, and `End` with its outcome and its `reason` (Record.md, End). Only a command line naming no verb, or a verb no steward has, writes no record, since `Begin` needs a verb; it says why on standard error and exits 2.
+A run that is refused, held for later or out of time still writes its record, so a runner reads why rather than guessing from silence: `Begin` (and, for `explain`, its `Declaration`), the steps as far as they went, and `End` with its outcome and its `reason` (Record.md, End). Only a command line naming no verb, or a verb no steward has, writes no record, since `Begin` needs a verb; it says why on standard error and exits 2. `--help` given alone names no verb and is no refusal: it says the verbs and exits 0 (Arguments).
 
 - **Refused before any step:** an argument, an input, or the project's own declaration that doesn't read. No step runs.
 - **A step refuses or says not now:** that step judged nothing, so it is recorded `Skipped`, every later step is `Skipped`, and the run ends `Refused` (2) or `NotNow` (75).
@@ -66,6 +66,7 @@ A run that is refused, held for later or out of time still writes its record, so
 - A step that didn't run is `Skipped`, never `Passed`. A skipped step is recorded with its `StepEnded`, so the record shows what wasn't judged.
 - A fact the steward couldn't read is absent, never a default. A measurement not taken is `Unchanged` or `NotQuiet`, said, never last time's number.
 - A step whose verdict is replayed from a kept one names it `Replayed`, and replays only when every input the verdict depends on is the same.
+- A step that records a `Failure` ends `Failed`, whatever it returns, since a `Failure` says why a step failed and a record never says that of a step it shows as passed.
 - A record that doesn't read whole is no record, and the reader says why.
 
 ### Steps and their order
@@ -86,7 +87,7 @@ Standard output carries one line per step as it ends, its name, outcome and seco
 
 Is this change good? Judges the checkout, or `STEWARD_CANDIDATE` when it's set, through every step the project names: `Preflight`, `Build`, `Check`, `Test`, and `Measure` last, where the project measures on verify. Prints `UnitEnded` for each unit a step ran or replayed, `Finding` for what a check reported, and a `Failure` before every failed step.
 
-On a `Land` event whose every step passed, it may print one `Landing` object: the tree to land in place of the candidate and its message, when the project changes what lands. It commits and pushes nothing itself.
+On a `Land` event whose every step passed, it may print one `Landing` object: the tree to land in place of the candidate and its message, when the project changes what lands. A step asks for it, and it is printed after the last step, only once every step passed. Asked for on any other event, the landing is an error to the step that asked, and a step that returns that error fails. It commits and pushes nothing itself.
 
 On a `Fill` event it judges the base as it would a candidate, keeps what it warms in `STEWARD_CACHE`, measures nothing and prints no `Landing`.
 
@@ -96,7 +97,7 @@ How fast is it? Measures the project on its named reference: a machine and a com
 
 ### release
 
-Build, sign, package, publish. Its steps are `Build`, `Package` and `Publish`, and it prints an `Artifact` for each thing it makes, with its sha256, and for each thing it publishes, with where. Publishing can't be taken back, so release refuses (exit 2) before any step unless the version it publishes is named and the commit is the one that version names. `--dry-run` does every step but `Publish`, recorded `Skipped`.
+Build, sign, package, publish. Its steps are `Build`, `Package` and `Publish`, after the project's own `Preflight`, and it prints an `Artifact` for each thing it makes, with its sha256, and for each thing it publishes, with where. Publishing can't be taken back, so release refuses (exit 2) before any step unless `--version <version>` names the version it publishes. How a version names its commit (a tag, a manifest) is the project's, so checking that the commit judged is the one that version names is the project's own `Preflight` step, which fails the release when it isn't. `--dry-run` does every step but `Publish`, recorded `Skipped`, and still needs `--version`, since what it packages is named by the version.
 
 ### generate
 

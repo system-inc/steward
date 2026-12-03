@@ -90,8 +90,9 @@ func Run(project Project, arguments []string, environment Environment) int {
 		return exitCodes[record.OutcomeRefused]
 	}
 
-	// Help for a verb the project doesn't hold isn't help: the verb is refused, and its record says so below.
-	if parsed.help && parsed.verbProblem == nil {
+	// Help beside a verb the project doesn't hold, or an argument it doesn't know, isn't help: the run is
+	// refused, and where a verb is named its record says so below.
+	if parsed.help && parsed.verbProblem == nil && parsed.argumentProblem == nil {
 		writeHelp(lineStart{guard: output}, project, parsed)
 		return exitCodes[record.OutcomePassed]
 	}
@@ -173,9 +174,14 @@ func openRecord(destination *string, environment Environment, output *lineGuard)
 func (run *verbRun) execute() record.Outcome {
 	inputs, inputProblem := readInputs(run.environment.Variables, run.environment.WorkingDirectory)
 	run.inputs = inputs
-	// The commit judged is the runner's candidate when it names one. Reading the checkout's own HEAD waits
-	// for the machine reader, so without a candidate the commit is absent rather than guessed.
-	run.write(record.Begin{Verb: run.verb, Project: run.project.Name, Commit: inputs.Candidate})
+	// The commit judged is the runner's candidate when it names one, and otherwise the checkout's own HEAD,
+	// absent when it can't be read rather than guessed. A candidate set but unreadable is refused below, and
+	// the checkout's HEAD was never what the runner asked to judge, so Begin names neither.
+	commit := inputs.Candidate
+	if _, candidateSet := run.environment.Variables[VariableCandidate]; !candidateSet {
+		commit = readHead(run.environment.WorkingDirectory)
+	}
+	run.write(record.Begin{Verb: run.verb, Project: run.project.Name, Commit: commit})
 	if run.verb == record.VerbExplain {
 		run.write(declarationOf(run.project))
 	}

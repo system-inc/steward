@@ -32,7 +32,7 @@ The first object, and only there.
 | `version` | `1` |
 | `verb` | `Verify`, `Measure`, `Release`, `Generate` or `Explain` |
 | `project` | text: the project's own name for itself |
-| `commit?` | commit: what the steward judged, read from the checkout |
+| `commit?` | commit: the commit the steward judged: `STEWARD_CANDIDATE` when the runner set it (Verbs.md, Inputs), otherwise the checkout's `HEAD`. Absent when the steward can't read it. |
 
 ```json
 {"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"example","commit":"0123456789abcdef0123456789abcdef01234567"}
@@ -185,7 +185,7 @@ What the project checks and needs, for people and for `explain`. The second obje
 |---|---|
 | `verbs` | object whose keys are from `Verify`, `Measure`, `Release` and `Generate` (another is `ValueNotInSet` at `verbs.<key>`), each to `{steps: [{name: text, phase}]}`, its steps in order. A verb the project doesn't hold is absent. |
 | `toolchains` | object of text to text: each toolchain it needs and the version |
-| `inputs` | array of text: each variable it reads, the `STEWARD_*` ones (Verbs.md, Inputs) and its own |
+| `inputs` | array of text: each variable it reads. First the `STEWARD_*` ones it reads, in the order Verbs.md's Inputs table lists them, then the project's own, in the project's order. |
 | `metrics` | array of `{name: text, unit: text, better}` |
 | `events` | object from an event's name to an object of at most 16 fields, each `String`, `Number` or `Boolean`, the names held to Event's grammar. At most 32 events. |
 

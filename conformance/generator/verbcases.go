@@ -5,8 +5,11 @@ import (
 	"strings"
 )
 
-// exampleTree is a tree a landing names.
-const exampleTree = "89abcdef0123456789abcdef0123456789abcdef"
+// exampleTree is a tree a landing names, and exampleCandidate a commit a runner hands as its candidate.
+const (
+	exampleTree      = "89abcdef0123456789abcdef0123456789abcdef"
+	exampleCandidate = "0123456789abcdef0123456789abcdef01234567"
+)
 
 // stewardInputs are the runner's variables in the order contract/Verbs.md's Inputs table lists them, the order a
 // declaration names them in before the project's own.
@@ -47,12 +50,30 @@ var quietlessProject = holding("measure", verbOf(
 	stepOf("Quiet", "Preflight", notNow("the machine isn't quiet")),
 ))
 
-// releaseProject holds release, building, packaging and publishing.
-var releaseProject = holding("release", verbOf(
-	stepOf("Compile", "Build"),
-	stepOf("Package", "Package"),
-	stepOf("Publish", "Publish"),
-))
+// The artifact a release packages, and where it publishes it.
+const (
+	releasedArtifact      = `{"type":"Artifact","step":"Package","name":"example-darwin-arm64.tar.gz","bytes":18874368,"sha256":"0000000000000000000000000000000000000000000000000000000000000001"}`
+	publishedArtifact     = `{"type":"Artifact","step":"Publish","name":"example-darwin-arm64.tar.gz","bytes":18874368,"sha256":"0000000000000000000000000000000000000000000000000000000000000001","where":"https://example.com/releases/1.2.0/example-darwin-arm64.tar.gz"}`
+	releasedArtifactBytes = 18874368
+	releasedArtifactHash  = "0000000000000000000000000000000000000000000000000000000000000001"
+)
+
+// releasingProject holds release: the project's own check that the commit is the one the version names, then
+// building, packaging and publishing an artifact. versionCheck is what that check does.
+func releasingProject(versionCheck ...action) scriptedProject {
+	artifact := map[string]any{"name": "example-darwin-arm64.tar.gz", "bytes": releasedArtifactBytes, "sha256": releasedArtifactHash}
+	published := map[string]any{"name": "example-darwin-arm64.tar.gz", "bytes": releasedArtifactBytes, "sha256": releasedArtifactHash,
+		"where": "https://example.com/releases/1.2.0/example-darwin-arm64.tar.gz"}
+	return holding("release", verbOf(
+		stepOf("Publish", "Publish", action{"Artifact": published}),
+		stepOf("Package", "Package", action{"Artifact": artifact}),
+		stepOf("Compile", "Build"),
+		stepOf("Version", "Preflight", versionCheck...),
+	))
+}
+
+// releaseProject is a release whose commit is the one its version names.
+var releaseProject = releasingProject()
 
 // landingProject holds verify: a step that asks to land a tree, then tests that do what they're given.
 func landingProject(tests ...action) scriptedProject {
@@ -73,6 +94,20 @@ var (
 	generatedTree = map[string]string{"steady.txt": "steady\n", "generated/table.txt": "new table\n", "index.txt": "new index\n"}
 	staleTree     = map[string]string{"steady.txt": "steady\n", "generated/table.txt": "old table\n", "index.txt": "old index\n"}
 )
+
+// The records explain is handed: a failed run's file, a green run's log among a runner's lines, and a log cut off
+// before its end line.
+var (
+	redRecordFile  = map[string]string{"run.jsonl": wholeRecord(redVerify)}
+	greenRecordLog = map[string]string{"run.log": "runner: starting\n" + strings.Join(framedLog(greenVerify), "\n") + "\n"}
+	cutRecordLog   = map[string]string{"cut.log": strings.Join(framedLines(greenVerify), "\n") + "\n"}
+)
+
+// withFiles is expected with the working directory's files after the run.
+func withFiles(expected verbExpected, files map[string]string) verbExpected {
+	expected.Files = files
+	return expected
+}
 
 func base64Of(text string) string {
 	return base64.StdEncoding.EncodeToString([]byte(text))
@@ -315,7 +350,8 @@ func verbCases() []verbCase {
 	add(verbCase{
 		name: "RefusesAHistoryThatIsAFile", description: "STEWARD_HISTORY naming a file, not a directory, is refused, exit 2.",
 		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_HISTORY": "history"},
-		files: map[string]string{"history": "a file, not a repository\n"}, expected: refusedBeforeAnyStep("Verify"),
+		files:    map[string]string{"history": "a file, not a repository\n"},
+		expected: withFiles(refusedBeforeAnyStep("Verify"), map[string]string{"history": "a file, not a repository\n"}),
 	})
 	add(verbCase{
 		name: "RefusesACacheThatIsNotThere", description: "STEWARD_CACHE naming nothing that exists is refused, exit 2.",
@@ -339,9 +375,9 @@ func verbCases() []verbCase {
 		expected: verbExpected{Exit: 0, Record: recordOf("Passed", singleTestsRecord...), FramesOnStandardOutput: false},
 	})
 	add(verbCase{
-		name: "KeepsTheRecordFromATerminal", description: "With no --record and a terminal on standard output, the record is kept back.",
+		name: "KeepsTheRecordFromATerminal", description: "With no --record and a terminal on standard output, the record is kept back, and written to no file.",
 		project: singleTestsProject, arguments: []string{"verify"}, terminal: true,
-		expected: verbExpected{Exit: 0, Record: nil, FramesOnStandardOutput: false},
+		expected: verbExpected{Exit: 0, Record: nil, Files: map[string]string{}, FramesOnStandardOutput: false},
 	})
 	add(verbCase{
 		name: "FramesTheRecordOffATerminal", description: "With no --record and no terminal on standard output, the record is printed framed.",
@@ -424,6 +460,58 @@ func verbCases() []verbCase {
 		},
 	})
 
+	// release.
+	add(verbCase{
+		name:        "ReleasesWithoutPublishingOnADryRun",
+		description: "release --dry-run, its version named, does every step but Publish, recorded Skipped, and passes with the artifacts it packaged.",
+		project:     releaseProject, arguments: []string{"release", "--version", "1.2.0", "--dry-run"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Release"),
+			startedOf("Version", "Preflight"), endedOf("Version", "Preflight", "Passed"),
+			startedOf("Compile", "Build"), endedOf("Compile", "Build", "Passed"),
+			startedOf("Package", "Package"), releasedArtifact, endedOf("Package", "Package", "Passed"),
+			endedOf("Publish", "Publish", "Skipped"),
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name: "ReleasesAndPublishes", description: "release with its version named packages an artifact and publishes it, saying where.",
+		project: releaseProject, arguments: []string{"release", "--version=1.2.0"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Release"),
+			startedOf("Version", "Preflight"), endedOf("Version", "Preflight", "Passed"),
+			startedOf("Compile", "Build"), endedOf("Compile", "Build", "Passed"),
+			startedOf("Package", "Package"), releasedArtifact, endedOf("Package", "Package", "Passed"),
+			startedOf("Publish", "Publish"), publishedArtifact, endedOf("Publish", "Publish", "Passed"),
+			endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name:        "StopsAReleaseWhoseCommitIsNotTheVersions",
+		description: "How a version names its commit is the project's, so its own Preflight step checks it, and a failure there publishes nothing, exit 1.",
+		project:     releasingProject(failing("1.2.0 names another commit")), arguments: []string{"release", "--version", "1.2.0"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Release"),
+			startedOf("Version", "Preflight"), failureOf("Version", "1.2.0 names another commit"), endedOf("Version", "Preflight", "Failed"),
+			endedOf("Compile", "Build", "Skipped"), endedOf("Package", "Package", "Skipped"), endedOf("Publish", "Publish", "Skipped"),
+			endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name: "RefusesADryRunWithoutAVersion", description: "What a dry run packages is named by its version, so release --dry-run without --version is refused, exit 2.",
+		project: releaseProject, arguments: []string{"release", "--dry-run"}, expected: refusedBeforeAnyStep("Release"),
+	})
+
+	// Begin's commit.
+	add(verbCase{
+		name: "NamesTheCandidateInBegin", description: "Begin names the commit judged: STEWARD_CANDIDATE when the runner sets it.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_CANDIDATE": exampleCandidate},
+		expected: ranFramed(0, "Passed",
+			`{"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"example","commit":"`+exampleCandidate+`"}`,
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed"),
+		),
+	})
+
 	// explain.
 	explainedProject := exampleProject(map[string]scriptedVerb{
 		"verify":  verbOf(stepOf("Tests", "Test"), stepOf("Compile", "Build"), stepOf("Speed", "Measure"), stepOf("Format", "Preflight")),
@@ -446,20 +534,20 @@ func verbCases() []verbCase {
 	add(verbCase{
 		name: "ExplainsARecordInAFile", description: "explain reads a record file that reads whole, here of a failed run, and exits 0, since the record read.",
 		project: singleTestsProject, arguments: []string{"explain", "run.jsonl"},
-		files:    map[string]string{"run.jsonl": wholeRecord(redVerify)},
-		expected: ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")),
+		files:    redRecordFile,
+		expected: withFiles(ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")), redRecordFile),
 	})
 	add(verbCase{
 		name: "ExplainsARecordInALog", description: "explain reads a record framed on a log among a runner's other lines, and exits 0.",
 		project: singleTestsProject, arguments: []string{"explain", "run.log"},
-		files:    map[string]string{"run.log": "runner: starting\n" + strings.Join(framedLog(greenVerify), "\n") + "\n"},
-		expected: ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")),
+		files:    greenRecordLog,
+		expected: withFiles(ranFramed(0, "Passed", beginOf("Explain"), singleTestsDeclaration, endOf("Passed")), greenRecordLog),
 	})
 	add(verbCase{
 		name: "ExplainRefusesABrokenRecord", description: "explain handed a log cut off before its end line says why it is no record, and is refused, exit 2.",
 		project: singleTestsProject, arguments: []string{"explain", "cut.log"},
-		files:    map[string]string{"cut.log": strings.Join(framedLines(greenVerify), "\n") + "\n"},
-		expected: ranFramed(2, "Refused", beginOf("Explain"), singleTestsDeclaration, endOf("Refused")),
+		files:    cutRecordLog,
+		expected: withFiles(ranFramed(2, "Refused", beginOf("Explain"), singleTestsDeclaration, endOf("Refused")), cutRecordLog),
 	})
 
 	// --help.
@@ -467,6 +555,24 @@ func verbCases() []verbCase {
 		name: "HelpRunsNothing", description: "--help says what the verb takes and exits 0, running nothing and writing no record: no generated file changes.",
 		project: generatingProject, arguments: []string{"generate", "--help"}, files: staleTree,
 		expected: verbExpected{Exit: 0, Record: nil, Files: staleTree, FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "HelpWithoutAVerb", description: "--help with no verb says the verbs the project holds and exits 0, writing no record.",
+		project: singleTestsProject, arguments: []string{"--help"},
+		expected: verbExpected{Exit: 0, Record: nil, FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "HelpForReleaseNeedsNoVersion", description: "--help runs nothing, so release --help needs no --version, and exits 0 writing no record.",
+		project: releaseProject, arguments: []string{"release", "--help"},
+		expected: verbExpected{Exit: 0, Record: nil, FramesOnStandardOutput: false},
+	})
+	add(verbCase{
+		name: "RefusesAnUnknownArgumentBesideHelp", description: "An argument the verb doesn't know is refused beside --help too, never ignored, and its record says so, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify", "--help", "--fast"}, expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesAnArgumentBesideHelpWithoutAVerb", description: "--help with no verb beside another argument is refused, and with no verb writes no record, exit 2.",
+		project: singleTestsProject, arguments: []string{"--help", "--fast"}, expected: refusedWithoutARecord(),
 	})
 	add(verbCase{
 		name: "RefusesHelpForAVerbNotHeld", description: "--help for a verb the project doesn't hold is refused like the verb itself, and its record says so, exit 2.",

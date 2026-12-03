@@ -1,5 +1,5 @@
 {
-    "description": "With no --record and a terminal on standard output, the record is kept back.",
+    "description": "With no --record and a terminal on standard output, the record is kept back, and written to no file.",
     "project": {
         "name": "example",
         "toolchains": {},

@@ -197,8 +197,8 @@ func verbCaseAgrees(t *testing.T, caseDirectory string) bool {
 	actualRecord, failure := readRunRecord(given.Arguments, workingDirectory, output, exit)
 	if failure != nil {
 		differs("reading the run's record: %v", failure)
-	} else if wantRecord := decodeValue(t, expected.Record); !matches(withoutSeconds(wantRecord), withoutSeconds(actualRecord)) {
-		differs("record differs\n got: %s\nwant: %s", encodeForMessage(withoutSeconds(actualRecord)), encodeForMessage(withoutSeconds(wantRecord)))
+	} else if wantRecord, gotRecord := masked(decodeValue(t, expected.Record)), masked(actualRecord); !matches(wantRecord, gotRecord) {
+		differs("record differs\n got: %s\nwant: %s", encodeForMessage(gotRecord), encodeForMessage(wantRecord))
 	}
 	if expected.Files != nil {
 		actualFiles := filesUnder(t, workingDirectory)
@@ -562,6 +562,35 @@ func answerAsValue(result record.Result) (any, error) {
 	}
 	var value any
 	return value, json.Unmarshal(text, &value)
+}
+
+// masked is a reader's answer with what belongs to the machine rather than the contract taken out: every
+// Machine object, whose values are the machine's own, and every seconds field.
+func masked(answer any) any {
+	return withoutSeconds(withoutMachine(answer))
+}
+
+// withoutMachine is a reader's answer with every Machine object taken out of its objects.
+func withoutMachine(answer any) any {
+	object, isObject := answer.(map[string]any)
+	if !isObject {
+		return answer
+	}
+	objects, hasObjects := object["objects"].([]any)
+	if !hasObjects {
+		return answer
+	}
+	kept := map[string]any{}
+	maps.Copy(kept, object)
+	others := []any{}
+	for _, read := range objects {
+		if readObject, isReadObject := read.(map[string]any); isReadObject && readObject["type"] == "Machine" {
+			continue
+		}
+		others = append(others, read)
+	}
+	kept["objects"] = others
+	return kept
 }
 
 // withoutSeconds is value with every field named seconds taken out, at any depth, since a run's times differ

@@ -83,17 +83,21 @@ type verbCaseFile struct {
 }
 
 // verbExpected is what expected.json holds: the exit, the reader's answer for the record the run wrote (nil when
-// it wrote none), the working directory's files after the run when the case compares them, and whether any
-// frame reached standard output.
+// it wrote none), the working directory's files after the run, and whether any frame reached standard output.
+// Files is written whenever it isn't nil, so an empty map says the directory is empty after the run; a case that
+// lays files always states them.
 type verbExpected struct {
 	Exit                   int               `json:"exit"`
 	Record                 *readAnswer       `json:"record"`
-	Files                  map[string]string `json:"files,omitempty"`
+	Files                  map[string]string `json:"files,omitzero"`
 	FramesOnStandardOutput bool              `json:"framesOnStandardOutput"`
 }
 
 // renderVerbCase is a verb case's files, by name, as the generator writes them.
 func renderVerbCase(testCase verbCase) (map[string][]byte, error) {
+	if len(testCase.files) > 0 && testCase.expected.Files == nil {
+		return nil, fmt.Errorf("the case lays files and doesn't say the files after the run")
+	}
 	caseFile := verbCaseFile{
 		Description: testCase.description,
 		Project:     testCase.project,

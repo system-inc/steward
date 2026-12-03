@@ -19,5 +19,8 @@
             }
         ]
     },
+    "files": {
+        "history": "a file, not a repository\n"
+    },
     "framesOnStandardOutput": true
 }
