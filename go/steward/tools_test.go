@@ -210,6 +210,48 @@ func TestRunToolStopsAtTheDeadline(t *testing.T) {
 	}
 }
 
+// TestRunToolStopsWhenItsStopEnds stops one tool of two a step runs side by side when the step ends that tool's
+// Stop, answers Stop's cause as its error, and leaves the other running to its own end, as a step that fails fast
+// stops its siblings.
+func TestRunToolStopsWhenItsStopEnds(t *testing.T) {
+	t.Parallel()
+	sibling := errors.New("a sibling went red")
+	fake := &fakeTools{does: func(cancel context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
+		if command.Arguments[0] == "finishes" {
+			return steward.ToolExit{}, nil
+		}
+		select {
+		case <-cancel.Done():
+			return steward.ToolExit{Code: -1}, nil
+		case <-time.After(deadlineGuard):
+			return steward.ToolExit{}, errors.New("the tool wasn't stopped")
+		}
+	}}
+	stopped := make(chan error, 1)
+	finished := make(chan error, 1)
+	project := verifyProject(step(&journal{}, "Tests", record.PhaseTest, func(stepContext *steward.Context) error {
+		stop, stopTool := context.WithCancelCause(context.Background())
+		go func() {
+			_, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"waits"}, Stop: stop})
+			stopped <- failure
+		}()
+		_, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"finishes"}, Stop: stop})
+		finished <- failure
+		stopTool(sibling)
+		failure = <-stopped
+		stopped <- failure
+		return failure
+	}))
+	result := runVerb(t, project, setup{arguments: []string{"verify"}, tools: fake.runner()})
+	expectExit(t, result, 1)
+	if failure := <-finished; failure != nil {
+		t.Errorf("the tool that finished before its Stop ended answered %v", failure)
+	}
+	if failure := <-stopped; !errors.Is(failure, sibling) {
+		t.Errorf("the stopped tool answered %v, not its Stop's cause", failure)
+	}
+}
+
 // TestRunToolStaysUnderTheRoot refuses a directory that would leave the project's root, running nothing.
 func TestRunToolStaysUnderTheRoot(t *testing.T) {
 	t.Parallel()
