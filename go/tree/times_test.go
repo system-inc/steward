@@ -1,6 +1,9 @@
 package tree
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +192,39 @@ func TestParseListingReadsEachEntry(t *testing.T) {
 	}
 	if paths := ParsePaths("a.go\x00source/b c.go\x00"); strings.Join(paths, "|") != "a.go|source/b c.go" {
 		t.Errorf("ParsePaths read %q", paths)
+	}
+}
+
+// TestStampInputIsWhatADirectorysTimeIsDrawnFrom gives, for each directory of fixedListing, the input whose digest
+// DirectoryTimes stamps the directory by, from the entries directly in it, in any order.
+func TestStampInputIsWhatADirectorysTimeIsDrawnFrom(t *testing.T) {
+	t.Parallel()
+	entries, parseError := ParseListing(fixedListing)
+	if parseError != nil {
+		t.Fatal(parseError)
+	}
+	times, timesError := DirectoryTimes(fixedListing)
+	if timesError != nil {
+		t.Fatal(timesError)
+	}
+	held := map[string][]Entry{".": {}}
+	for _, entry := range entries {
+		parent := path.Dir(entry.Path)
+		// Prepended, so the input is shown to sort what it is handed.
+		held[parent] = append([]Entry{entry}, held[parent]...)
+	}
+	for directory, inside := range held {
+		digest := sha256.Sum256([]byte(StampInput(inside)))
+		stamp, timeError := ObjectTime(hex.EncodeToString(digest[:]))
+		if timeError != nil {
+			t.Fatal(timeError)
+		}
+		if !stamp.Equal(times[directory]) {
+			t.Errorf("%s's stamp input times it %v, but DirectoryTimes stamps it %v", directory, stamp, times[directory])
+		}
+	}
+	if want := "a.go\x00file\x00" + "inner\x00directory\x00" + "link\x00link\x00" + "run.sh\x00file\x00"; StampInput(
+		held["source"]) != want {
+		t.Errorf("source's stamp input is %q, want %q", StampInput(held["source"]), want)
 	}
 }

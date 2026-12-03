@@ -144,6 +144,18 @@ func DirectoryTimes(listing string) (map[string]time.Time, error) {
 	return times, nil
 }
 
+// StampInput is what the stamp draws the time of a directory from, given entries, the entries directly in it: each by
+// the last element of its Path and the kind its Mode lays on disk (entryKind), as DirectoryTimes hashes them. A
+// caller holding two listings of one directory can compare their inputs to say whether its stamped time moved, without
+// timing it.
+func StampInput(entries []Entry) string {
+	held := make([]directoryEntry, 0, len(entries))
+	for _, entry := range entries {
+		held = append(held, directoryEntry{name: path.Base(entry.Path), kind: entryKind(entry.Mode)})
+	}
+	return directoryStampInput(held)
+}
+
 // directoryEntry is one entry directly in a directory, by its name and its kind (entryKind).
 type directoryEntry struct {
 	name string

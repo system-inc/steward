@@ -7,6 +7,10 @@
 // starts reads, ReopenListing what a go list child read, and OwnCacheEnvironment, IsolateCache and SetOwnCache give the
 // go commands a test starts a cache of the test's own.
 //
+// ExplainReruns says, for each test package that ran rather than replayed, why: its test binary changed, an input it
+// reads changed while its binary didn't, or nothing it can name moved. It reads the runs' own test logs and compares
+// against the record the last run left, which it takes as an input and answers anew, never keeping it itself.
+//
 // TrimLog keeps a test binary's test log to the lines go reads back, so a replayed result costs what go's key needs
 // and no more. go test hands a cacheable test binary `-test.testlogfile`, and the binary writes there every
 // environment variable it reads and every file it opens or stats, a line each, never deduplicated. go keeps the log
@@ -40,8 +44,12 @@ import (
 // result.
 const logFlag = "test.testlogfile"
 
-// logHeader opens every test log; go reads a log without it as no log (testlogMagic in cmd/go).
-const logHeader = "# test log\n"
+// logHeaderLine is the line that opens every test log; go reads a log without it as no log (testlogMagic in cmd/go).
+// logHeader is the line with its newline, as the log holds it.
+const (
+	logHeaderLine = "# test log"
+	logHeader     = logHeaderLine + "\n"
+)
 
 // startingDirectory is the directory the binary started in, read before any test runs: go starts it in the package's
 // directory, with `PWD` beside it, so os.Getwd says it as go does, and a test that changes directory and doesn't come
