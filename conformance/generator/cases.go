@@ -512,5 +512,17 @@ func recordCases() []testCase {
 		lines: with(frameLines, 2, frameLines[2]+"\r"), exit: exitCode(0),
 		expected: refusedAtLine("FrameMalformed", 3, 2),
 	})
+	// The readings the Go reader and the Python reader each made where no fixture yet held them together.
+	add(testCase{
+		name: "RefusesAnyFrameAfterTheEndLine", description: "After the end line, a frame of any number is EndLineRepeated, never PieceOutOfOrder.",
+		lines: append(slices.Clone(green), frames(1, beginVerify, pieceBytesMost)...), exit: exitCode(0),
+		expected: refusedAtLine("EndLineRepeated", 9, 7),
+	})
+	objectRefusal("RefusesTheFirstFailingValueInAField", "Within a field, values are checked in the order it holds them: a toolchain past its bound before a later one of the wrong type.", 1,
+		fmt.Sprintf(`{"type":"Machine","toolchains":{"go":"%s","swift":6}}`, strings.Repeat("v", 401)), "FieldPastBound", "toolchains.go")
+	objectRefusal("RefusesANegativeZeroCount", "A count is written with no minus sign, so -0 isn't one.", 6, `{"type":"Count","name":"packages run","value":-0}`, "ValueNotInSet", "value")
+	objectRefusal("RefusesACountPastWhatAFloatHoldsExactly", "A count above 9,007,199,254,740,991.", 6, `{"type":"Count","name":"packages run","value":9007199254740992}`, "ValueNotInSet", "value")
+	objectRefusal("RefusesAPathWithAnEmptySegment", "A relative path's segments are never empty.", 4, `{"type":"Finding","step":"Build","file":"reader//frames.go","rule":"r","message":"m"}`, "ValueNotInSet", "file")
+	objectRefusal("RefusesAPathWithADotSegment", "A relative path's segments are never `.`.", 4, `{"type":"Finding","step":"Build","file":"./reader/frames.go","rule":"r","message":"m"}`, "ValueNotInSet", "file")
 	return cases
 }
