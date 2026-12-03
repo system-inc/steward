@@ -123,8 +123,8 @@ func TestTestBinariesFingerprintsEachTestMain(t *testing.T) {
 	}
 }
 
-// TestTheCauseIsChosenInOrder reads each cause in the order it is chosen: no record, a binary new since, a binary
-// changed, and with the binary the last run's, each input that moved joined in its order, the stamp's scheme, the
+// TestTheCauseIsChosenInOrder reads each cause in the order it is chosen: no record, a package this run's listing left
+// out, which reads no cause rather than a binary changed, a binary new since, a binary changed, and with the binary the last run's, each input that moved joined in its order, the stamp's scheme, the
 // paths read, past five of them counted, the paths left off the stamp and the variables; and unexplained when none
 // did, a record that names no scheme claiming nothing about it.
 func TestTheCauseIsChosenInOrder(t *testing.T) {
@@ -145,6 +145,10 @@ func TestTheCauseIsChosenInOrder(t *testing.T) {
 		want        string
 	}{
 		{"no record", binaries, nil, nil, []string{"a"}, "no record of the last run's test binaries, so no cause is read"},
+		{"not listed this run", map[string]string{"y": "same"}, held(RerunRecord{}), nil, []string{"a"},
+			"it wasn't listed this run, so no cause is read"},
+		{"listed in neither run", map[string]string{"y": "same"}, &RerunRecord{Binaries: map[string]string{"y": "same"}},
+			nil, nil, "it wasn't listed this run, so no cause is read"},
 		{"a binary new since", binaries, &RerunRecord{Binaries: map[string]string{"y": "same"}}, nil, []string{"a"},
 			"its test binary is new since the last run"},
 		{"a binary changed", map[string]string{"x": "other"}, held(RerunRecord{Moved: []string{"m"}}), nil,

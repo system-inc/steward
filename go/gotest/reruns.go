@@ -236,8 +236,8 @@ func TestBinaries(directory string, run Go, packages []string, flags ...string) 
 // CauseOfRerun is why ran, a tested package that ran rather than replayed, ran this run, whose test binaries are
 // binaries (TestBinaries), against last, the record the last run left, nil when none was read; environment is the
 // tests' environment as RerunRecord.Environment says it, and changed the laid paths its own test log says it read
-// whose object moved since (ReadsChanged). One line, never a guess, chosen in this order: no record; a binary new
-// since; a binary changed; then each input that moved, the stamp's scheme, the paths it read, the paths the last
+// whose object moved since (ReadsChanged). One line, never a guess, chosen in this order: no record; a package this
+// run's listing left out, which has no binary to read a cause from; a binary new since; a binary changed; then each input that moved, the stamp's scheme, the paths it read, the paths the last
 // run's tests left off the stamp and the variables, joined; and unexplained when none did. Past readsChangedShown
 // changed paths, the rest are counted.
 func CauseOfRerun(ran string, binaries map[string]string, last *RerunRecord, environment []string,
@@ -246,11 +246,16 @@ func CauseOfRerun(ran string, binaries map[string]string, last *RerunRecord, env
 	if last == nil {
 		return "no record of the last run's test binaries, so no cause is read"
 	}
+	// A package the listing left out has no binary to compare, which isn't a binary that changed.
+	now, listed := binaries[ran]
+	if !listed {
+		return "it wasn't listed this run, so no cause is read"
+	}
 	before, known := last.Binaries[ran]
 	if !known {
 		return "its test binary is new since the last run"
 	}
-	if binaries[ran] != before {
+	if now != before {
 		return "its test binary changed: its own code or a package it imports"
 	}
 	causes := []string{}

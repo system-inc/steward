@@ -1,0 +1,190 @@
+package gotest
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// RaceRunSeparator divides a race token's package from its run when the token is written as one word,
+// `<package>@<run>`, as a project's list of race tokens may keep them. No import path holds it.
+const RaceRunSeparator = "@"
+
+// RaceToken is one package whose tests run a second time under the race detector: a concurrency test catches its
+// race only there, and the plain run goes without it. A token runs the whole package, or only the tests its Run
+// selects, for a package whose every test under -race would take too long.
+type RaceToken struct {
+	// Package is the package's import path, as go test names it in its events.
+	Package string
+	// Run is a -run pattern selecting the tests that run under -race, empty for every test of the package.
+	Run string
+}
+
+// ParseRaceToken reads a token written as one word: the import path, then, when only some tests run, the separator
+// and the run. The run is everything after the first separator, so a pattern may hold one of its own.
+func ParseRaceToken(word string) RaceToken {
+	importPath, run, _ := strings.Cut(word, RaceRunSeparator)
+	return RaceToken{Package: importPath, Run: run}
+}
+
+// String writes the token as one word, as ParseRaceToken reads it.
+func (token RaceToken) String() string {
+	if token.Run == "" {
+		return token.Package
+	}
+	return token.Package + RaceRunSeparator + token.Run
+}
+
+// Plan is one Test step's go test runs, as plain data: what RunTests runs, under which flags, in which order, and
+// whether its jobs run side by side.
+type Plan struct {
+	// Directory is where every go test runs, relative to the project's root with forward slashes, the module's own
+	// directory. Empty is the root.
+	Directory string
+	// Module is the module's path, so a Rerun names a package by its directory, `./<directory>`, as a person types it.
+	// Empty names it by its import path, which go test reads as well.
+	Module string
+	// Packages are the import paths whose tests run, as go list names them: never a pattern, since a package a job was
+	// handed and never reported is judged by its name, and a pattern names none.
+	Packages []string
+	// Races are the packages whose tests run again under -race. Each token's package is an import path, as in Packages.
+	Races []RaceToken
+	// First are the packages expected to rerun, run in a first pass before the rest, so a change's own packages report
+	// in seconds and a red among them stops the run before the rest starts. A race token whose package is here runs in
+	// the first pass too. A package here that isn't in Packages or Races is not run.
+	First []string
+	// Beside runs a pass's jobs side by side, each its own go test, so the pass takes about as long as its longest job.
+	// Unset, they run one after another, and a red stops every job after it before it starts.
+	Beside bool
+	// Timeout is go test's -timeout for each package's test binary; zero leaves go's own default.
+	Timeout time.Duration
+	// CountOnce gives every go test -count=1, so no result is replayed from Go's test cache: the run for a cache that
+	// can't be trusted. Unset, a package whose inputs didn't change replays.
+	CountOnce bool
+	// Flags are any other flags every go test gets, after the plan's own and before the packages, such as -work.
+	Flags []string
+	// Variables and Unset are the go tests' environment over the run's own, as steward.Tool takes them: the project's
+	// choice of Go cache, its GOFLAGS.
+	Variables map[string]string
+	Unset     []string
+}
+
+// testInvocation is one go test a job starts: its arguments after the program's name, the import paths it is handed,
+// each of which reports or is judged unreported, and the race token it runs, when it runs under -race.
+type testInvocation struct {
+	arguments []string
+	packages  []string
+	race      bool
+	run       string
+}
+
+// unitName is a package's unit as one invocation tested it: the import path for the plain run, and after it `-race`
+// and the run's pattern for a race run, so a package's race unit never takes its plain unit's name.
+func (invocation testInvocation) unitName(importPath string) string {
+	switch {
+	case !invocation.race:
+		return importPath
+	case invocation.run == "":
+		return importPath + " -race"
+	}
+	return importPath + " -race -run " + invocation.run
+}
+
+// testJob is go tests run one after another, as one job of a pass: the plain run, the whole-package race run, or the
+// race runs each selecting their tests. A job is the unit that runs beside the others, so a package split across
+// several runs of its own is one more kind of job.
+type testJob struct {
+	name        string
+	invocations []testInvocation
+}
+
+// testPasses lays the plan out as its passes, each a list of jobs: the first pass, of the packages and race tokens
+// First names, when it names any the plan runs, then the rest. An empty job is left out, and so is an empty pass.
+func testPasses(plan Plan) ([][]testJob, error) {
+	if slices.ContainsFunc(plan.Packages, func(importPath string) bool { return importPath == "" }) {
+		return nil, errors.New("gotest: a plan's package is an import path, and one is empty")
+	}
+	for _, token := range plan.Races {
+		if token.Package == "" {
+			return nil, fmt.Errorf("gotest: the race token %q names no package", token.String())
+		}
+	}
+	first := func(importPath string) bool { return slices.Contains(plan.First, importPath) }
+	firstPackages, restPackages := []string{}, []string{}
+	for _, importPath := range plan.Packages {
+		if first(importPath) {
+			firstPackages = append(firstPackages, importPath)
+		} else {
+			restPackages = append(restPackages, importPath)
+		}
+	}
+	firstRaces, restRaces := []RaceToken{}, []RaceToken{}
+	for _, token := range plan.Races {
+		if first(token.Package) {
+			firstRaces = append(firstRaces, token)
+		} else {
+			restRaces = append(restRaces, token)
+		}
+	}
+	passes := [][]testJob{}
+	for _, pass := range []struct {
+		prefix   string
+		packages []string
+		races    []RaceToken
+	}{
+		{"first ", firstPackages, firstRaces},
+		{"", restPackages, restRaces},
+	} {
+		if jobs := passJobs(plan, pass.prefix, pass.packages, pass.races); len(jobs) > 0 {
+			passes = append(passes, jobs)
+		}
+	}
+	return passes, nil
+}
+
+// passJobs are one pass's jobs: its packages in one go test, its whole-package race tokens in another under -race,
+// and its race tokens with a run each in a go test of its own, one after another in one job. Each job's name opens
+// with prefix, so a stop names the pass it was in.
+func passJobs(plan Plan, prefix string, packages []string, races []RaceToken) []testJob {
+	flags := []string{"test", "-json"}
+	if plan.Timeout > 0 {
+		flags = append(flags, "-timeout", plan.Timeout.String())
+	}
+	if plan.CountOnce {
+		flags = append(flags, "-count=1")
+	}
+	flags = append(flags, plan.Flags...)
+	jobs := []testJob{}
+	if len(packages) > 0 {
+		jobs = append(jobs, testJob{name: prefix + "tests", invocations: []testInvocation{{
+			arguments: slices.Concat(flags, packages),
+			packages:  slices.Clone(packages),
+		}}})
+	}
+	whole, selected := []string{}, []testInvocation{}
+	for _, token := range races {
+		if token.Run == "" {
+			whole = append(whole, token.Package)
+			continue
+		}
+		selected = append(selected, testInvocation{
+			arguments: slices.Concat(flags, []string{"-race", "-run", token.Run, token.Package}),
+			packages:  []string{token.Package},
+			race:      true,
+			run:       token.Run,
+		})
+	}
+	if len(whole) > 0 {
+		jobs = append(jobs, testJob{name: prefix + "race", invocations: []testInvocation{{
+			arguments: slices.Concat(flags, []string{"-race"}, whole),
+			packages:  whole,
+			race:      true,
+		}}})
+	}
+	if len(selected) > 0 {
+		jobs = append(jobs, testJob{name: prefix + "race runs", invocations: selected})
+	}
+	return jobs
+}
