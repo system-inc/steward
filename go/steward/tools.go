@@ -101,6 +101,11 @@ type Tool struct {
 	// the tool started may hold its output open after it exits; past the bound RunTool stops waiting, keeps
 	// what was said, and the result's HeldOutput says so. Zero is DefaultHeldOutputBound.
 	HeldOutputBound time.Duration
+	// Stop, when set, stops the tool when it ends, as the step's own Context does at the verb's deadline. A
+	// step that runs tools side by side and fails fast hands each its own Stop and ends the others' when one
+	// goes red, so every stop is still the runner's signal to the process its own start returned, and nothing
+	// else. A tool Stop ended answers Stop's cause as its error.
+	Stop context.Context
 }
 
 // ToolResult is how a tool's run ended, and what it said.
@@ -218,8 +223,15 @@ func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 	if bound <= 0 {
 		bound = DefaultHeldOutputBound
 	}
+	// The tool runs under the step's Context, ended early too when the step's own Stop ends.
+	cancel, stopTool := context.WithCancelCause(stepContext)
+	defer stopTool(nil)
+	if tool.Stop != nil {
+		stopWithStep := context.AfterFunc(tool.Stop, func() { stopTool(context.Cause(tool.Stop)) })
+		defer stopWithStep()
+	}
 	began := run.environment.Now()
-	exit, failure := run.environment.Tools.Run(stepContext, command)
+	exit, failure := run.environment.Tools.Run(cancel, command)
 	heldOutput := awaitOutput(exit, bound)
 	said.flush()
 	output, cut := kept.contents()
@@ -230,6 +242,9 @@ func (stepContext *Context) RunTool(tool Tool) (ToolResult, error) {
 	}
 	if stepContext.Err() != nil {
 		return result, stepContext.Err()
+	}
+	if cancel.Err() != nil {
+		return result, context.Cause(cancel)
 	}
 	if failure != nil {
 		return result, fmt.Errorf("%s couldn't be run: %v", tool.Name, failure)
