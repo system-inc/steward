@@ -36,7 +36,13 @@ A runner hands a steward what it knows through these variables, and through noth
 | `STEWARD_BASELINE` | base64 of the JSON the last `Baseline` object held (Record.md), from the run that last landed on the base. Empty means there's none, and a steward says so rather than comparing with nothing. |
 | `STEWARD_CACHE` | a directory the steward may keep across runs on this machine. Absent means nothing is kept, and the run is as correct, only slower. |
 
-**A candidate never writes what a later run reads.** On `Land` and `Ask` the steward is built from the code it judges, so it is untrusted there. On those runs `STEWARD_CACHE` may be a copy that dies with the run, and a steward expects nothing it writes to it to be there next time. Only `Fill` and `Push` runs, on code the base already holds, write the kept cache. A steward is as correct on an empty cache as on a warm one.
+**A candidate's writes are kept only if it lands.** On `Land` and `Ask` the steward is built from the code it judges, so it is untrusted there, and what it writes must not reach a later run unless that code becomes the base's own. So:
+
+- On `Land`, `STEWARD_CACHE` is a layer over the kept cache. The runner keeps the layer only when the candidate lands: when the base, read by the runner from where the base lives and never from the job's word, is exactly the commit the run judged. A run that went red, was abandoned, or judged a commit other than the one that landed has its layer dropped. When two runs judged the one commit that landed, one layer is kept and the other dropped, said in words, and layers never merge. A layer not kept within 24 hours of its run is gone.
+- On `Ask`, `STEWARD_CACHE` is a copy that dies with the run.
+- On `Fill` and `Push`, which run code the base already holds, the steward writes the kept cache itself.
+
+A steward expects nothing it writes to be there next time, and is as correct on an empty cache as on a warm one. The same rule holds for any store a later run reads a verdict from: a verdict replayed is one a landed or base run kept, never one a candidate wrote.
 
 A variable that is set but can't be read as its grammar says (an event outside the set, a commit that isn't 40 hex, a baseline that isn't base64 JSON, a directory that isn't one) is refused (exit 2), naming it. It is never read as unset. A project's own facts (a toolchain's root, a laid dependency set) come in variables the project names itself, declared the same way.
 

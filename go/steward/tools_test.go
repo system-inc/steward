@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,7 +23,7 @@ import (
 // those named missing, and running one does what the test says, noting each command it was handed.
 type fakeTools struct {
 	missing []string
-	does    func(cancel context.Context, command steward.ToolCommand) (int, error)
+	does    func(cancel context.Context, command steward.ToolCommand) (steward.ToolExit, error)
 	mutex   sync.Mutex
 	ran     []steward.ToolCommand
 }
@@ -33,7 +36,7 @@ func (fake *fakeTools) runner() steward.ToolRunner {
 			}
 			return "/fake/bin/" + name, nil
 		},
-		Run: func(cancel context.Context, command steward.ToolCommand) (int, error) {
+		Run: func(cancel context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
 			fake.mutex.Lock()
 			fake.ran = append(fake.ran, command)
 			fake.mutex.Unlock()
@@ -74,7 +77,7 @@ func TestRunToolRefusesWithoutARunner(t *testing.T) {
 // was judged.
 func TestRunToolRefusesAToolNotOnThePath(t *testing.T) {
 	t.Parallel()
-	fake := &fakeTools{missing: []string{"gofmt"}, does: func(context.Context, steward.ToolCommand) (int, error) { return 0, nil }}
+	fake := &fakeTools{missing: []string{"gofmt"}, does: func(context.Context, steward.ToolCommand) (steward.ToolExit, error) { return steward.ToolExit{}, nil }}
 	seen := make(chan steward.ToolResult, 1)
 	result := runVerb(t, toolProject(steward.Tool{Name: "gofmt", Arguments: []string{"-l", "."}}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
 	expectExit(t, result, 2)
@@ -92,10 +95,10 @@ func TestRunToolRefusesAToolNotOnThePath(t *testing.T) {
 func TestRunTool(t *testing.T) {
 	t.Parallel()
 	directory := t.TempDir()
-	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (int, error) {
+	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
 		fmt.Fprintf(command.StandardOutput, "listed %s/a.go\n", command.Directory)
 		fmt.Fprintf(command.StandardError, "%s/a.go:3: a value is never read\nand the end, unended", command.Directory)
-		return 1, nil
+		return steward.ToolExit{Code: 1}, nil
 	}}
 	var standardOutput bytes.Buffer
 	seen := make(chan steward.ToolResult, 1)
@@ -130,11 +133,11 @@ func TestRunTool(t *testing.T) {
 // order the tool wrote them.
 func TestRunToolKeepsBothStreams(t *testing.T) {
 	t.Parallel()
-	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (int, error) {
+	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
 		fmt.Fprint(command.StandardOutput, "first\n")
 		fmt.Fprint(command.StandardError, "second\n")
 		fmt.Fprint(command.StandardOutput, "third\n")
-		return 0, nil
+		return steward.ToolExit{}, nil
 	}}
 	seen := make(chan steward.ToolResult, 1)
 	result := runVerb(t, toolProject(steward.Tool{Name: "go", Arguments: []string{"run", "."}}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
@@ -153,7 +156,7 @@ func TestRunToolKeepsBothStreams(t *testing.T) {
 func TestRunToolKeepsTheEndOfItsOutput(t *testing.T) {
 	t.Parallel()
 	const lineCount = 200000
-	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (int, error) {
+	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
 		var chunk bytes.Buffer
 		for index := range lineCount {
 			fmt.Fprintf(&chunk, "line %06d of the tool's long account of itself\n", index+1)
@@ -164,7 +167,7 @@ func TestRunToolKeepsTheEndOfItsOutput(t *testing.T) {
 		}
 		fmt.Fprintf(&chunk, "%s\n", strings.Repeat("ü", 500))
 		command.StandardError.Write(chunk.Bytes())
-		return 2, nil
+		return steward.ToolExit{Code: 2}, nil
 	}}
 	seen := make(chan steward.ToolResult, 1)
 	result := runVerb(t, toolProject(steward.Tool{Name: "go", Arguments: []string{"test", "./..."}}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
@@ -189,12 +192,12 @@ func TestRunToolKeepsTheEndOfItsOutput(t *testing.T) {
 // ran it times out.
 func TestRunToolStopsAtTheDeadline(t *testing.T) {
 	t.Parallel()
-	fake := &fakeTools{does: func(cancel context.Context, _ steward.ToolCommand) (int, error) {
+	fake := &fakeTools{does: func(cancel context.Context, _ steward.ToolCommand) (steward.ToolExit, error) {
 		select {
 		case <-cancel.Done():
-			return -1, nil
+			return steward.ToolExit{Code: -1}, nil
 		case <-time.After(deadlineGuard):
-			return 0, errors.New("the tool wasn't stopped")
+			return steward.ToolExit{}, errors.New("the tool wasn't stopped")
 		}
 	}}
 	seen := make(chan steward.ToolResult, 1)
@@ -211,7 +214,7 @@ func TestRunToolStopsAtTheDeadline(t *testing.T) {
 func TestRunToolStaysUnderTheRoot(t *testing.T) {
 	t.Parallel()
 	for _, outside := range []string{"../elsewhere", "/elsewhere", "go/../.."} {
-		fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (int, error) { return 0, nil }}
+		fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (steward.ToolExit, error) { return steward.ToolExit{}, nil }}
 		seen := make(chan steward.ToolResult, 1)
 		result := runVerb(t, toolProject(steward.Tool{Name: "go", Directory: outside}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
 		expectExit(t, result, 1)
@@ -224,12 +227,223 @@ func TestRunToolStaysUnderTheRoot(t *testing.T) {
 // TestRunToolCouldNotStart answers an error for a program that couldn't be started, which fails the step.
 func TestRunToolCouldNotStart(t *testing.T) {
 	t.Parallel()
-	fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (int, error) {
-		return -1, errors.New("exec format error")
+	fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (steward.ToolExit, error) {
+		return steward.ToolExit{Code: -1}, errors.New("exec format error")
 	}}
 	seen := make(chan steward.ToolResult, 1)
 	result := runVerb(t, toolProject(steward.Tool{Name: "go"}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
 	expectExit(t, result, 1)
 	expectRecord(t, readLog(t, result), "Begin Verify", "Started Vet", "Failure Vet: go couldn't be run: exec format error", "Ended Vet Failed", "End Failed")
 	<-seen
+}
+
+// TestRunToolVariables hands a tool the run's own variables with the tool's set over them and its unset taken
+// out, sorted by name and each once, and leaves the run's own untouched for the next tool.
+func TestRunToolVariables(t *testing.T) {
+	t.Parallel()
+	fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (steward.ToolExit, error) { return steward.ToolExit{}, nil }}
+	runVariables := map[string]string{"PATH": "/usr/bin", "HOME": "/home/example", "TOKEN": "kept from the tool"}
+	tool := steward.Tool{
+		Name:      "go",
+		Variables: map[string]string{"HOME": "/elsewhere", "GOFLAGS": "-mod=readonly"},
+		Unset:     []string{"TOKEN", "NEVER_SET"},
+	}
+	project := verifyProject(step(&journal{}, "Vet", record.PhaseCheck, func(stepContext *steward.Context) error {
+		if _, failure := stepContext.RunTool(tool); failure != nil {
+			return failure
+		}
+		_, failure := stepContext.RunTool(steward.Tool{Name: "gofmt"})
+		return failure
+	}))
+	result := runVerb(t, project, setup{arguments: []string{"verify"}, variables: runVariables, tools: fake.runner()})
+	expectExit(t, result, 0)
+	commands := fake.commands()
+	if len(commands) != 2 {
+		t.Fatalf("ran %+v", commands)
+	}
+	if want := []string{"GOFLAGS=-mod=readonly", "HOME=/elsewhere", "PATH=/usr/bin"}; !slices.Equal(commands[0].Variables, want) {
+		t.Errorf("the tool saw %q, want %q", commands[0].Variables, want)
+	}
+	if want := []string{"HOME=/home/example", "PATH=/usr/bin", "TOKEN=kept from the tool"}; !slices.Equal(commands[1].Variables, want) {
+		t.Errorf("the next tool saw %q, want the run's own %q", commands[1].Variables, want)
+	}
+	if runVariables["HOME"] != "/home/example" || runVariables["TOKEN"] != "kept from the tool" || len(runVariables) != 3 {
+		t.Errorf("the run's own variables changed: %v", runVariables)
+	}
+}
+
+// TestRunToolRefusesAVariableSetAndUnset fails the step, running nothing, when a tool both sets and unsets one
+// name, since the step asked for two things at once.
+func TestRunToolRefusesAVariableSetAndUnset(t *testing.T) {
+	t.Parallel()
+	fake := &fakeTools{does: func(context.Context, steward.ToolCommand) (steward.ToolExit, error) { return steward.ToolExit{}, nil }}
+	seen := make(chan steward.ToolResult, 1)
+	tool := steward.Tool{Name: "go", Variables: map[string]string{"GOFLAGS": ""}, Unset: []string{"GOFLAGS"}}
+	result := runVerb(t, toolProject(tool, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
+	expectExit(t, result, 1)
+	expectRecord(t, readLog(t, result), "Begin Verify", "Started Vet",
+		"Failure Vet: steward: go is given the variable GOFLAGS both to set and to unset, and a tool's variable is one or the other",
+		"Ended Vet Failed", "End Failed")
+	if len(fake.commands()) != 0 {
+		t.Errorf("ran %v", fake.commands())
+	}
+	<-seen
+}
+
+// TestRunToolStandardInput hands a tool the input its step gives, and an empty one when the step gives none.
+func TestRunToolStandardInput(t *testing.T) {
+	t.Parallel()
+	for _, given := range []struct {
+		input io.Reader
+		want  string
+	}{
+		{input: strings.NewReader("package main\n"), want: "package main\n"},
+		{input: nil, want: ""},
+	} {
+		var mutex sync.Mutex
+		read := "never read"
+		fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
+			if command.StandardInput == nil {
+				return steward.ToolExit{Code: 1}, nil
+			}
+			text, failure := io.ReadAll(command.StandardInput)
+			mutex.Lock()
+			read = string(text)
+			mutex.Unlock()
+			return steward.ToolExit{}, failure
+		}}
+		seen := make(chan steward.ToolResult, 1)
+		result := runVerb(t, toolProject(steward.Tool{Name: "gofmt", StandardInput: given.input}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
+		expectExit(t, result, 0)
+		if ran := <-seen; ran.Failed() {
+			t.Errorf("given %q, the tool was handed no reader", given.want)
+		}
+		mutex.Lock()
+		if read != given.want {
+			t.Errorf("the tool read %q, want %q", read, given.want)
+		}
+		mutex.Unlock()
+	}
+}
+
+// runWithin runs a verb and fails the test, rather than hanging it, when the run takes longer than guard.
+func runWithin(t *testing.T, guard time.Duration, project steward.Project, given setup) ran {
+	t.Helper()
+	if given.directory == "" {
+		given.directory = t.TempDir()
+	}
+	finished := make(chan ran, 1)
+	go func() { finished <- runVerb(t, project, given) }()
+	select {
+	case result := <-finished:
+		return result
+	case <-time.After(guard):
+		t.Fatalf("the run was still going after %s", guard)
+		return ran{}
+	}
+}
+
+// TestRunToolNamesHeldOutput stops waiting for a tool's output once something it started has held it open past
+// the bound, keeps what was said, and says so in the result, its lines and the step's standard error, whatever
+// code the tool exited with.
+func TestRunToolNamesHeldOutput(t *testing.T) {
+	t.Parallel()
+	var stopped sync.Once
+	stoppedReading := make(chan struct{})
+	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
+		fmt.Fprint(command.StandardError, "vet: one finding\n")
+		// The output ends only once the runner stops reading it, as a pipe a program left running holds does.
+		return steward.ToolExit{
+			Code:        1,
+			OutputEnded: stoppedReading,
+			StopReading: func() { stopped.Do(func() { close(stoppedReading) }) },
+		}, nil
+	}}
+	seen := make(chan steward.ToolResult, 1)
+	tool := steward.Tool{Name: "go", Arguments: []string{"vet", "./..."}, HeldOutputBound: 5 * time.Millisecond}
+	result := runWithin(t, deadlineGuard, toolProject(tool, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
+	expectExit(t, result, 0)
+	ran := <-seen
+	message := "go exited, and something it started still held its output open, so the steward stopped waiting and kept what was said until then"
+	if !ran.HeldOutput || ran.ExitCode != 1 || string(ran.Output) != "vet: one finding\n" || ran.HeldOutputMessage() != message {
+		t.Errorf("result %+v, output %q", ran, ran.Output)
+	}
+	if lines := ran.Lines(); !slices.Equal(lines, []string{"vet: one finding", message}) {
+		t.Errorf("lines %q", lines)
+	}
+	if !strings.Contains(result.stderr, "vet: one finding\n"+message+"\n") {
+		t.Errorf("standard error doesn't name the held output after the tool's words:\n%s", result.stderr)
+	}
+}
+
+// TestRunToolWaitsForOutputWithinTheBound keeps what a tool's output carries after it exits, when it ends within
+// the bound, and says nothing was held.
+func TestRunToolWaitsForOutputWithinTheBound(t *testing.T) {
+	t.Parallel()
+	fake := &fakeTools{does: func(_ context.Context, command steward.ToolCommand) (steward.ToolExit, error) {
+		outputEnded := make(chan struct{})
+		go func() {
+			defer close(outputEnded)
+			fmt.Fprint(command.StandardError, "said after it exited\n")
+		}()
+		return steward.ToolExit{OutputEnded: outputEnded, StopReading: func() {}}, nil
+	}}
+	seen := make(chan steward.ToolResult, 1)
+	result := runWithin(t, deadlineGuard, toolProject(steward.Tool{Name: "go"}, seen), setup{arguments: []string{"verify"}, tools: fake.runner()})
+	expectExit(t, result, 0)
+	ran := <-seen
+	if ran.HeldOutput || string(ran.Output) != "said after it exited\n" || ran.HeldOutputMessage() != "" {
+		t.Errorf("result %+v, output %q", ran, ran.Output)
+	}
+	if lines := ran.Lines(); !slices.Equal(lines, []string{"said after it exited"}) {
+		t.Errorf("lines %q", lines)
+	}
+}
+
+// heldOutputScript says the run's variable and echoes its input, then leaves a subshell behind holding its
+// output for two seconds, which then marks that it ended and exits on its own.
+const heldOutputScript = `echo "$GREETING"; /bin/cat; ( /bin/sleep 2; : > holder-ended ) &`
+
+// TestRunToolProcessHeldOutput runs a real shell through FromProcess's runner, whose subshell holds its output
+// after the shell exits, and finds the run ends at the bound, naming it, rather than waiting on the subshell. It
+// is the one test that starts a program, since the real runner's pipes are what the fakes stand in for, and it
+// shows the variables and input reach the program too. It signals nothing: the subshell ends on its own, and the
+// test waits for its mark, so nothing it started outlives it.
+func TestRunToolProcessHeldOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runs /bin/sh, which Windows lacks")
+	}
+	t.Parallel()
+	directory := t.TempDir()
+	seen := make(chan steward.ToolResult, 1)
+	tool := steward.Tool{
+		Name:            "/bin/sh",
+		Arguments:       []string{"-c", heldOutputScript},
+		Variables:       map[string]string{"GREETING": "hello"},
+		StandardInput:   strings.NewReader("from the step\n"),
+		HeldOutputBound: 100 * time.Millisecond,
+	}
+	began := time.Now()
+	result := runWithin(t, deadlineGuard, toolProject(tool, seen), setup{arguments: []string{"verify"}, directory: directory, tools: steward.FromProcess().Tools})
+	elapsed := time.Since(began)
+	ran := <-seen
+	t.Cleanup(func() {
+		// The temporary directory is removed after this, so the subshell's mark is waited for first.
+		marked := time.Now().Add(deadlineGuard)
+		for time.Now().Before(marked) {
+			if _, failure := os.Stat(filepath.Join(directory, "holder-ended")); failure == nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Errorf("the subshell never marked that it ended")
+	})
+
+	expectExit(t, result, 0)
+	if !ran.HeldOutput || ran.ExitCode != 0 || string(ran.Output) != "hello\nfrom the step\n" {
+		t.Errorf("result %+v, output %q", ran, ran.Output)
+	}
+	if elapsed >= 2*time.Second {
+		t.Errorf("the run took %s, waiting on the subshell rather than the bound", elapsed)
+	}
 }
