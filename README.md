@@ -18,12 +18,25 @@ A steward knows its project and nothing about where it runs. A terminal, a conti
 contract/        the record format (Record.md) and the verbs' rules (Verbs.md), as a spec
 conformance/     fixtures every implementation must pass: the same records in, the same verdicts and refusals out
 go/              the Go module, github.com/system-inc/steward/go
+command/steward/ this repository's own steward, built on the Go module
 typescript/      the npm package, @system-inc/steward
 ```
 
 The contract is the steward. Each implementation speaks it, and the conformance suite holds every one of them to it with the same fixtures. A change to the contract lands with its fixtures and every implementation in the same pull request.
 
 A project imports the library by version, a module or a package, and keeps only its own recipes: its steps, its checks, its measurements.
+
+## Its own steward
+
+This repository is judged by a steward of its own, in command/steward/, built on the Go library from the checkout it judges rather than from a published version. From the repository's root:
+
+```
+go run ./command/steward verify      gofmt and no dashes, then go vet, the fixtures' drift and the names rule, then the race tests
+go run ./command/steward generate    write the conformance fixtures again, and fail on any that changed
+go run ./command/steward explain     what it checks and needs, or a record it wrote, in plain words
+```
+
+`--record <path>` writes the record to a file, and `explain <path>` reads it back. The go.work at the root is what lets these run from there. A runner builds it first (`go build -o <scratch>/steward ./command/steward`) and runs the binary, since `go run` turns every failing exit into 1 and a runner needs the steward's own code.
 
 ## Rules of this repository
 

@@ -1,0 +1,9 @@
+// The workspace lets the steward run from the repository's root, which is the root it judges:
+// go run ./command/steward verify
+go 1.27
+
+use (
+	./command/steward
+	./conformance/generator
+	./go
+)

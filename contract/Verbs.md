@@ -10,7 +10,7 @@ steward generate    rebuild everything derived, then fail on drift
 steward explain     what this project checks and needs; a record in plain words
 ```
 
-A steward knows its project and nothing about where it runs. A terminal, a continuous integration service and a merge queue run the same verb with the same arguments and read the same record (Record.md). How the command is spelled is the project's: `go run ./command/steward verify` in a Go module, `pnpm steward verify` in a TypeScript package. What it does is this contract.
+A steward knows its project and nothing about where it runs. A terminal, a continuous integration service and a merge queue run the same verb with the same arguments and read the same record (Record.md). How the command is spelled is the project's: `go run ./command/steward verify` by hand in a Go module, `pnpm steward verify` in a TypeScript package. What it does is this contract. A runner needs the exit code as the steward gave it (Exit codes), and `go run` turns every failing exit into 1, so a runner of a Go steward builds it from the checkout and runs the binary, and any spelling a runner uses must hand the code through unchanged.
 
 ## Every verb
 
