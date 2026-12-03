@@ -247,7 +247,7 @@ func validateProject(project Project) error {
 			flagNames[flag.Name] = true
 		}
 	}
-	return nil
+	return checkToolchainVersions(project)
 }
 
 // writeHelp says what each verb the project holds does, or what one verb does and every flag it takes.

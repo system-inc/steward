@@ -8,8 +8,12 @@
 package steward
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +27,10 @@ type Project struct {
 	Name string
 	// Toolchains maps each toolchain the project needs to its version, for explain's declaration.
 	Toolchains map[string]string
+	// ToolchainVersions says how to ask a declared toolchain which version it is, for the record's Machine.
+	// Go, declared and not named here, is asked by `go env GOVERSION`; any other toolchain not named here
+	// isn't asked, and the Machine leaves it out.
+	ToolchainVersions map[string]VersionCommand
 	// Inputs are the variables the project reads beyond the STEWARD_ ones, such as a toolchain's root. A step
 	// reads one through Context.Variable, which reads no variable this list doesn't name.
 	Inputs []string
@@ -88,6 +96,9 @@ type Environment struct {
 	StandardOutputIsTerminal bool
 	// Now reads the clock, for each step's seconds and the verb's.
 	Now func() time.Time
+	// Machine reads the machine the run is on, for the record's Machine object. Its zero value reads
+	// nothing, and the record then holds no Machine.
+	Machine MachineReader
 }
 
 // FromProcess reads the Environment of the running process. It is the only place this package reads the
@@ -112,5 +123,25 @@ func FromProcess() Environment {
 		WorkingDirectory:         workingDirectory,
 		StandardOutputIsTerminal: isTerminal,
 		Now:                      time.Now,
+		Machine: MachineReader{
+			System:   runtime.GOOS,
+			Command:  runMachineCommand,
+			ReadFile: os.ReadFile,
+			Cores:    runtime.NumCPU,
+		},
 	}
+}
+
+// runMachineCommand runs one of the machine's reads with its standard input empty, its standard error
+// dropped and the process's own variables beside the read's, and stops it when bounded ends.
+func runMachineCommand(bounded context.Context, name string, variables map[string]string, arguments ...string) ([]byte, error) {
+	command := exec.CommandContext(bounded, name, arguments...)
+	command.Env = slices.Clone(os.Environ())
+	for variable, value := range variables {
+		command.Env = append(command.Env, variable+"="+value)
+	}
+	// A child the program left holding its output would keep the read waiting past its bound once the
+	// program is stopped.
+	command.WaitDelay = time.Second
+	return command.Output()
 }

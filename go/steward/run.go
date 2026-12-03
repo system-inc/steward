@@ -65,6 +65,10 @@ type verbRun struct {
 	// endReason is why a run that judged nothing ended: the first refusal, hold or deadline, written as End's
 	// reason, since such a run has no Failure to say it.
 	endReason string
+	// machineRead delivers the machine read as the run began, nil when nothing was read, and stopMachineRead
+	// stops what is still being read. Both are nil for a run that reads no machine.
+	machineRead     <-chan *record.Machine
+	stopMachineRead context.CancelFunc
 }
 
 // because keeps the first reason a run ended without judging, and later ones only on standard error.
@@ -172,6 +176,15 @@ func openRecord(destination *string, environment Environment, output *lineGuard)
 
 // execute writes Begin, refuses what can't run, and runs the verb, answering its outcome. Run writes End.
 func (run *verbRun) execute() record.Outcome {
+	// The machine is read as the run begins, beside reading the inputs and the checkout, and waited for just
+	// before the first step (runSteps), since the record holds it before any step's object. A run refused
+	// before any step stops the reads and writes no Machine, and explain, which runs no step, reads none.
+	if run.held != nil && run.verb != record.VerbExplain {
+		var machineContext context.Context
+		machineContext, run.stopMachineRead = context.WithCancel(context.Background())
+		defer run.stopMachineRead()
+		run.machineRead = startMachineRead(machineContext, run.environment.Machine, run.project)
+	}
 	inputs, inputProblem := readInputs(run.environment.Variables, run.environment.WorkingDirectory)
 	run.inputs = inputs
 	// The commit judged is the runner's candidate when it names one, and otherwise the checkout's own HEAD,
@@ -211,6 +224,7 @@ func (run *verbRun) runSteps() record.Outcome {
 		verbContext, cancel = context.WithTimeout(context.Background(), run.held.Deadline)
 	}
 	defer cancel()
+	run.writeMachine(verbContext)
 
 	outcome := record.OutcomePassed
 	for _, step := range steps {
@@ -248,6 +262,23 @@ func (run *verbRun) runSteps() record.Outcome {
 		}
 	}
 	return outcome
+}
+
+// writeMachine waits for the machine read as the run began and writes it, before any step's object. Each read
+// is bounded on its own, so the wait is at most the slowest read's bound; a verb's deadline that passes first
+// ends the wait with no Machine written, and the steps then meet the deadline themselves.
+func (run *verbRun) writeMachine(verbContext context.Context) {
+	if run.machineRead == nil {
+		return
+	}
+	select {
+	case machine := <-run.machineRead:
+		if machine != nil {
+			run.write(*machine)
+		}
+	case <-verbContext.Done():
+		run.stopMachineRead()
+	}
 }
 
 func (run *verbRun) isDryRun() bool {
