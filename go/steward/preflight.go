@@ -147,11 +147,7 @@ func checkNotHeldByBase(stepContext *Context) error {
 	if slices.Contains(candidateCommit.parents, base) {
 		return nil
 	}
-	reached := false
-	failure = history.walk(base, nil, func(name string, _ commitObject) bool {
-		reached = name == judged.candidate
-		return !reached
-	})
+	reached, failure := history.holds(base, judged.candidate)
 	if failure != nil {
 		return judged.unreadable(failure)
 	}
@@ -241,7 +237,11 @@ func checkSubjectsFit(stepContext *Context, rule SubjectRule) error {
 	if failure != nil {
 		return failure
 	}
-	brought, failure := broughtCommits(judged.gitDirectory, judged.candidate, base)
+	history, failure := readHistory(judged.gitDirectory)
+	if failure != nil {
+		return judged.unreadable(failure)
+	}
+	brought, failure := broughtCommits(history, judged.candidate, base)
 	if failure != nil {
 		return judged.unreadable(failure)
 	}
@@ -263,31 +263,15 @@ func checkSubjectsFit(stepContext *Context, rule SubjectRule) error {
 	return nil
 }
 
-// broughtCommits are the commits reachable from candidate and not from base, in the order a walk from the candidate
-// meets them, the candidate first. The base's whole history is read first, so a commit of the branch that the base
-// already took by another road is known to be the base's.
-func broughtCommits(gitDirectory string, candidate string, base string) ([]BroughtCommit, error) {
-	history, failure := readHistory(gitDirectory)
+// broughtCommits are the commits reachable from candidate and not from base: the candidate first, then the others in
+// the order the walk meets them, the newest committer time first. The walk is history.paint's, which reads as far
+// as what the candidate brings and where it forked, not the base's whole history.
+func broughtCommits(history history, candidate string, base string) ([]BroughtCommit, error) {
+	painted, failure := history.paint(candidate, base)
 	if failure != nil {
 		return nil, failure
 	}
-	reachedFromBase := map[string]bool{}
-	failure = history.walk(base, nil, func(name string, _ commitObject) bool {
-		reachedFromBase[name] = true
-		return true
-	})
-	if failure != nil {
-		return nil, failure
-	}
-	brought := []BroughtCommit{}
-	failure = history.walk(candidate, reachedFromBase, func(name string, commit commitObject) bool {
-		brought = append(brought, BroughtCommit{Name: name, Parents: commit.parents, Subject: subjectOf(commit.message), Message: commit.message})
-		return true
-	})
-	if failure != nil {
-		return nil, failure
-	}
-	return brought, nil
+	return painted.brought, nil
 }
 
 // subjectOf is a message's subject as git log's %s prints it: blank lines before it skipped, then the lines of its
@@ -334,43 +318,4 @@ func readHistory(gitDirectory string) (history, error) {
 		read.shallow[commit] = true
 	}
 	return read, nil
-}
-
-// walk reads every commit reachable from start that stop doesn't hold, start included, each once, breadth first,
-// parents in order, and hands each to visit until visit answers false. A commit in stop is neither read nor walked
-// past, and a shallow history's edge is walked to and not past. Any commit it can't read whole, a parent a history
-// that isn't shallow there doesn't hold included, ends the walk with an error, never a shorter walk.
-//
-// It is bounded by what it reads, never by a depth: a walk costs one object read for each commit it reaches, each a
-// search of the pack indexes and an inflate, and holds each commit's name. On a long history that is every commit the
-// history holds, a hundred thousand reads for a hundred thousand commits; a shallow history laid for one landing
-// holds only what it was laid with.
-func (read history) walk(start string, stop map[string]bool, visit func(name string, commit commitObject) bool) error {
-	if stop[start] {
-		return nil
-	}
-	seen := map[string]bool{start: true}
-	queue := []string{start}
-	for len(queue) > 0 {
-		name := queue[0]
-		queue = queue[1:]
-		commit, failure := read.store.readCommit(name)
-		if failure != nil {
-			return failure
-		}
-		if !visit(name, commit) {
-			return nil
-		}
-		if read.shallow[name] {
-			continue
-		}
-		for _, parent := range commit.parents {
-			if seen[parent] || stop[parent] {
-				continue
-			}
-			seen[parent] = true
-			queue = append(queue, parent)
-		}
-	}
-	return nil
 }

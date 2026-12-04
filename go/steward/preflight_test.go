@@ -29,15 +29,17 @@ func commitOn(tree string, message string, parents ...string) []byte {
 
 // treeText is a tree's content as git writes it, its entries sorted as git sorts them: by name, a directory's as
 // though it ended in a slash.
-func treeText(entries ...treeEntry) []byte {
-	sortKey := func(entry treeEntry) string {
+func treeText(entries ...gitTreeEntry) []byte {
+	sortKey := func(entry gitTreeEntry) string {
 		if isTreeMode(entry.mode) {
 			return entry.name + "/"
 		}
 		return entry.name
 	}
 	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(first treeEntry, second treeEntry) int { return strings.Compare(sortKey(first), sortKey(second)) })
+	slices.SortFunc(sorted, func(first gitTreeEntry, second gitTreeEntry) int {
+		return strings.Compare(sortKey(first), sortKey(second))
+	})
 	var text bytes.Buffer
 	for _, entry := range sorted {
 		raw, failure := hex.DecodeString(entry.object)
@@ -217,7 +219,7 @@ func TestNotHeldByBaseRefusesWhatItCantJudge(t *testing.T) {
 }
 
 // pinnedCheckout lays a checkout whose HEAD is a commit on a tree holding the entries given, and answers its root.
-func pinnedCheckout(t *testing.T, lay func(gitDirectory string) []treeEntry) string {
+func pinnedCheckout(t *testing.T, lay func(gitDirectory string) []gitTreeEntry) string {
 	t.Helper()
 	root, gitDirectory := laidCheckout(t, "")
 	tree := writeLoose(t, gitDirectory, objectTree, treeText(lay(gitDirectory)...))
@@ -229,17 +231,17 @@ func pinnedCheckout(t *testing.T, lay func(gitDirectory string) []treeEntry) str
 }
 
 // withGitmodules are a tree's entries with a .gitmodules holding text and a README, laid in gitDirectory.
-func withGitmodules(t *testing.T, gitDirectory string, text string, entries ...treeEntry) []treeEntry {
+func withGitmodules(t *testing.T, gitDirectory string, text string, entries ...gitTreeEntry) []gitTreeEntry {
 	t.Helper()
 	modules := writeLoose(t, gitDirectory, objectBlob, []byte(text))
 	readme := writeLoose(t, gitDirectory, objectBlob, []byte("hello\n"))
-	return append([]treeEntry{{mode: "100644", name: ".gitmodules", object: modules}, {mode: "100644", name: "README.md", object: readme}}, entries...)
+	return append([]gitTreeEntry{{mode: "100644", name: ".gitmodules", object: modules}, {mode: "100644", name: "README.md", object: readme}}, entries...)
 }
 
 // directoryOf lays a tree of entries in gitDirectory and answers its entry under name.
-func directoryOf(t *testing.T, gitDirectory string, name string, entries ...treeEntry) treeEntry {
+func directoryOf(t *testing.T, gitDirectory string, name string, entries ...gitTreeEntry) gitTreeEntry {
 	t.Helper()
-	return treeEntry{mode: treeMode, name: name, object: writeLoose(t, gitDirectory, objectTree, treeText(entries...))}
+	return gitTreeEntry{mode: treeMode, name: name, object: writeLoose(t, gitDirectory, objectTree, treeText(entries...))}
 }
 
 // twoSubmodules is a .gitmodules naming two submodules, one at the root and one two directories down, spelled as a
@@ -250,15 +252,15 @@ const twoSubmodules = "# The tools the project builds with\n[submodule \"tools\"
 // the root and one nested, read from the checkout's HEAD, and a candidate with no .gitmodules at all.
 func TestSubmodulesPinnedPassesGitlinks(t *testing.T) {
 	t.Parallel()
-	pinned := pinnedCheckout(t, func(gitDirectory string) []treeEntry {
+	pinned := pinnedCheckout(t, func(gitDirectory string) []gitTreeEntry {
 		return withGitmodules(t, gitDirectory, twoSubmodules,
-			treeEntry{mode: gitlinkMode, name: "tools", object: exampleGitlink},
-			directoryOf(t, gitDirectory, "libraries", treeEntry{mode: gitlinkMode, name: "structure", object: exampleGitlink}),
+			gitTreeEntry{mode: gitlinkMode, name: "tools", object: exampleGitlink},
+			directoryOf(t, gitDirectory, "libraries", gitTreeEntry{mode: gitlinkMode, name: "structure", object: exampleGitlink}),
 		)
 	})
 	expectObjects(t, runPreflight(t, pinned, nil, SubmodulesPinned("Check")), checkPassed...)
-	none := pinnedCheckout(t, func(gitDirectory string) []treeEntry {
-		return []treeEntry{{mode: "100644", name: "README.md", object: writeLoose(t, gitDirectory, objectBlob, []byte("hello\n"))}}
+	none := pinnedCheckout(t, func(gitDirectory string) []gitTreeEntry {
+		return []gitTreeEntry{{mode: "100644", name: "README.md", object: writeLoose(t, gitDirectory, objectBlob, []byte("hello\n"))}}
 	})
 	expectObjects(t, runPreflight(t, none, nil, SubmodulesPinned("Check")), checkPassed...)
 }
@@ -267,18 +269,18 @@ func TestSubmodulesPinnedPassesGitlinks(t *testing.T) {
 // nothing, naming both in one Failure, and one whose .gitmodules git can't read.
 func TestSubmodulesPinnedFailsWhatIsntAGitlink(t *testing.T) {
 	t.Parallel()
-	root := pinnedCheckout(t, func(gitDirectory string) []treeEntry {
+	root := pinnedCheckout(t, func(gitDirectory string) []gitTreeEntry {
 		link := writeLoose(t, gitDirectory, objectBlob, []byte("../elsewhere/tools"))
 		return withGitmodules(t, gitDirectory, twoSubmodules,
-			treeEntry{mode: "120000", name: "tools", object: link},
-			directoryOf(t, gitDirectory, "libraries", treeEntry{mode: "100644", name: "README.md", object: link}),
+			gitTreeEntry{mode: "120000", name: "tools", object: link},
+			directoryOf(t, gitDirectory, "libraries", gitTreeEntry{mode: "100644", name: "README.md", object: link}),
 		)
 	})
 	expectFailedSaying(t, runPreflight(t, root, nil, SubmodulesPinned("Check")),
 		"tools: recorded as a symlink, mode 120000", "libraries/structure: nothing is recorded there")
-	unreadable := pinnedCheckout(t, func(gitDirectory string) []treeEntry {
+	unreadable := pinnedCheckout(t, func(gitDirectory string) []gitTreeEntry {
 		return withGitmodules(t, gitDirectory, "[submodule \"tools\"]\n\tpath = \"tools\n",
-			treeEntry{mode: gitlinkMode, name: "tools", object: exampleGitlink})
+			gitTreeEntry{mode: gitlinkMode, name: "tools", object: exampleGitlink})
 	})
 	expectFailedSaying(t, runPreflight(t, unreadable, nil, SubmodulesPinned("Check")), "a .gitmodules git can't read", "a quote isn't closed")
 }
@@ -429,7 +431,7 @@ func TestTheKitRunsBesideFirstParent(t *testing.T) {
 	t.Parallel()
 	root, gitDirectory := laidCheckout(t, "")
 	readme := writeLoose(t, gitDirectory, objectBlob, []byte("hello\n"))
-	tree := writeLoose(t, gitDirectory, objectTree, treeText(treeEntry{mode: "100644", name: "README.md", object: readme}))
+	tree := writeLoose(t, gitDirectory, objectTree, treeText(gitTreeEntry{mode: "100644", name: "README.md", object: readme}))
 	base := writeLoose(t, gitDirectory, objectCommit, commitOn(exampleTree, "The first commit"))
 	branch := writeLoose(t, gitDirectory, objectCommit, commitOn(tree, "area: a README", base))
 	candidate := writeLoose(t, gitDirectory, objectCommit, commitOn(tree, "Merge the branch", base, branch))
