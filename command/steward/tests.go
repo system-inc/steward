@@ -155,7 +155,7 @@ func runTests(stepContext *steward.Context) error {
 	}
 	// go test failed and named nothing that did, so its own words are all there is.
 	if result.Failed() && !recorded {
-		return stepContext.Failure(record.Failure{
+		return stepContext.Fail(record.Failure{
 			Message: "go test failed without naming a package or a test that did",
 			Lines:   result.Lines(),
 			Rerun:   new(shellCommand("go", "-C", testedModule, "test", "-race", "./...")),

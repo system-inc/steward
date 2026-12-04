@@ -407,6 +407,40 @@ func TestFailureSaidFailsTheStep(t *testing.T) {
 	}
 }
 
+// TestFailStopsTheCaller has a helper record its Failure through Fail and hand the answer back: the caller
+// stops there, since the answer is ErrStepFailed rather than nil, and the step ends Failed with that one
+// Failure and no second one for the error it returned. Fail on a step that has ended answers ErrStepEnded.
+func TestFailStopsTheCaller(t *testing.T) {
+	t.Parallel()
+	// The step has ended by the time runVerb returns, so reading what it kept here races with nothing.
+	var late *steward.Context
+	var answer error
+	project := verifyProject(
+		step(&journal{}, "Publish", record.PhaseTest, func(stepContext *steward.Context) error {
+			late = stepContext
+			check := func() error {
+				return stepContext.Fail(record.Failure{Message: "the registry didn't answer", Rerun: new("npm view example")})
+			}
+			answer = check()
+			if answer != nil {
+				return answer
+			}
+			return stepContext.Count("published", 1)
+		}),
+	)
+	result := runVerb(t, project, setup{arguments: []string{"verify"}})
+	expectExit(t, result, 1)
+	expectRecord(t, readLog(t, result),
+		"Begin Verify", "Started Publish", "Failure Publish: the registry didn't answer", "Ended Publish Failed", "End Failed",
+	)
+	if !errors.Is(answer, steward.ErrStepFailed) {
+		t.Errorf("Fail answered %v, and the caller would go on", answer)
+	}
+	if answer := late.Fail(record.Failure{Message: "too late"}); !errors.Is(answer, steward.ErrStepEnded) {
+		t.Errorf("Fail on an ended step answered %v", answer)
+	}
+}
+
 // TestRecordDestinations sends the record where --record says, and with none, framed onto anything but a
 // terminal and kept back from a terminal.
 func TestRecordDestinations(t *testing.T) {
