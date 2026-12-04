@@ -10,6 +10,7 @@ package main
 import (
 	"os"
 
+	"github.com/system-inc/steward/go/gotest"
 	"github.com/system-inc/steward/go/record"
 	"github.com/system-inc/steward/go/steward"
 )
@@ -34,6 +35,7 @@ var project = steward.Project{
 		{Name: "Format", Phase: record.PhasePreflight, Run: checkFormat, Description: "every Go module is laid out as gofmt lays it out"},
 		{Name: "Dashes", Phase: record.PhasePreflight, Run: checkDashes, Description: "no file outside the fixtures holds an em-dash or an en-dash"},
 		{Name: "Node", Phase: record.PhasePreflight, Run: checkNode, Description: "the node on the path is the version the TypeScript package is judged with"},
+		{Name: "Build", Phase: record.PhaseBuild, Run: buildModules, Description: "every Go module builds, so a compile error stops the run before the tests"},
 		{Name: "Packages", Phase: record.PhaseBuild, Run: installPackages, Description: "the TypeScript package's dependencies are laid as its lockfile pins them"},
 		{Name: "Vet", Phase: record.PhaseCheck, Run: vetModules, Description: "go vet finds nothing in any module"},
 		{Name: "Types", Phase: record.PhaseCheck, Run: checkTypes, Description: "tsc finds nothing in the TypeScript package, under its strict checks"},
@@ -46,6 +48,16 @@ var project = steward.Project{
 		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain, Description: toolchainDescription},
 		{Name: "Fixtures", Phase: record.PhaseBuild, Run: generateFixtures, Description: "writes every conformance fixture again, and removes any no case writes"},
 	}},
+}
+
+// buildModules builds every Go module of the workspace, writing nothing into the tree.
+func buildModules(stepContext *steward.Context) error {
+	return gotest.BuildModules(stepContext, gotest.ModulesPlan{})
+}
+
+// vetModules runs go vet over every Go module of the workspace.
+func vetModules(stepContext *steward.Context) error {
+	return gotest.VetModules(stepContext, gotest.ModulesPlan{})
 }
 
 // toolchainDescription says what the Toolchain step checks, the same on every verb that runs it.

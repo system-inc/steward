@@ -79,9 +79,27 @@ type jsonParser struct {
 	position int
 }
 
-// parseJSONObject parses text as exactly one JSON object, strictly: valid UTF-8, no lone surrogate, no
-// duplicate key, nothing but whitespace around it. It answers false for anything else.
+// ValidJSON says whether text is exactly one JSON value as the record reads JSON: valid UTF-8, no lone
+// surrogate, no duplicate key, nothing but whitespace around it. A steward reads STEWARD_BASELINE with it,
+// since what a Baseline held is handed back and is held to the grammar it was written in.
+func ValidJSON(text []byte) bool {
+	_, parsed := parseJSON(text)
+	return parsed
+}
+
+// parseJSONObject parses text as exactly one JSON object, strictly, as parseJSON does. It answers false for
+// anything else.
 func parseJSONObject(text []byte) (*jsonValue, bool) {
+	root, parsed := parseJSON(text)
+	if !parsed || root.kind != jsonObject {
+		return nil, false
+	}
+	return root, true
+}
+
+// parseJSON parses text as exactly one JSON value, strictly: valid UTF-8, no lone surrogate, no duplicate
+// key, nothing but whitespace around it. It answers false for anything else.
+func parseJSON(text []byte) (*jsonValue, bool) {
 	if !utf8.Valid(text) {
 		return nil, false
 	}
@@ -91,7 +109,7 @@ func parseJSONObject(text []byte) (*jsonValue, bool) {
 		return nil, false
 	}
 	parser.skipSpace()
-	if parser.position != len(text) || root.kind != jsonObject {
+	if parser.position != len(text) {
 		return nil, false
 	}
 	return root, true

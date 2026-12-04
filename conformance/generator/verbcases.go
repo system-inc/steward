@@ -359,6 +359,16 @@ func verbCases() []verbCase {
 		expected: refusedBeforeAnyStep("Measure"),
 	})
 	add(verbCase{
+		name: "RefusesABaselineWithADuplicateKey", description: "STEWARD_BASELINE holding an object with a key twice is refused, as Record.md reads JSON, exit 2.",
+		project: measuredProject(), arguments: []string{"measure"}, variables: map[string]string{"STEWARD_BASELINE": base64Of(`{"warm root":1,"warm root":2}`)},
+		expected: refusedBeforeAnyStep("Measure"),
+	})
+	add(verbCase{
+		name: "RefusesABaselineWithALoneSurrogate", description: "STEWARD_BASELINE holding a string with a lone surrogate escaped is refused, as Record.md reads JSON, exit 2.",
+		project: measuredProject(), arguments: []string{"measure"}, variables: map[string]string{"STEWARD_BASELINE": base64Of(`{"warm root":"\ud800"}`)},
+		expected: refusedBeforeAnyStep("Measure"),
+	})
+	add(verbCase{
 		name: "RefusesABaseThatIsNotACommit", description: "STEWARD_BASE that isn't 40 lowercase hex digits is refused, never read as unset or as a commit to find, exit 2.",
 		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": "HEAD^"},
 		expected: refusedBeforeAnyStep("Verify"),
