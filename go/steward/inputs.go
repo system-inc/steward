@@ -23,27 +23,48 @@ const (
 	EventAsk Event = "Ask"
 )
 
+// Replay says whether a step may replay a verdict that was kept, as a runner says it in STEWARD_REPLAY.
+type Replay string
+
+// The replays of contract/Verbs.md, Inputs.
+const (
+	// ReplayKept lets a step replay what a landed or base run kept, and is the replay when none is given.
+	ReplayKept Replay = "Kept"
+	// ReplayNone reads nothing kept: no verdict is replayed, STEWARD_CACHE is not read, and every unit runs.
+	// Writes still follow the event's rule, so a Push refreshes the kept cache from a cold run.
+	ReplayNone Replay = "None"
+)
+
 // The variables a runner hands a steward, and through nothing else. Run reads every one, so each is in
 // every declaration's inputs.
 const (
 	VariableEvent     = "STEWARD_EVENT"
 	VariableCandidate = "STEWARD_CANDIDATE"
+	VariableBase      = "STEWARD_BASE"
 	VariableHistory   = "STEWARD_HISTORY"
 	VariableTask      = "STEWARD_TASK"
 	VariableBaseline  = "STEWARD_BASELINE"
 	VariableCache     = "STEWARD_CACHE"
+	VariableReplay    = "STEWARD_REPLAY"
 )
 
 // stewardVariables are the runner's variables in the order Verbs.md lists them, the order a declaration
 // names them in.
-var stewardVariables = []string{VariableEvent, VariableCandidate, VariableHistory, VariableTask, VariableBaseline, VariableCache}
+var stewardVariables = []string{
+	VariableEvent, VariableCandidate, VariableBase, VariableHistory, VariableTask, VariableBaseline, VariableCache, VariableReplay,
+}
 
-// Inputs are what the runner handed the steward, each read strictly by its grammar. A variable that isn't
-// set is nil here, never a default, except Event, whose absence means Ask.
+// Inputs are what the runner handed the steward, each read strictly by its grammar, once, as the run
+// begins: nothing a step does later moves them. A variable that isn't set is nil here, never a default,
+// except Event, whose absence means Ask, and Replay, whose absence means Kept.
 type Inputs struct {
 	Event Event
 	// Candidate is the full commit to judge when it isn't the checkout's own HEAD, 40 lowercase hex digits.
 	Candidate *string
+	// Base is the full commit the candidate is judged against, the base's tip the runner laid it onto, 40
+	// lowercase hex digits. Nil when the runner handed none, and a step that needs one refuses, naming
+	// STEWARD_BASE, rather than guess one such as HEAD^.
+	Base *string
 	// History is a directory holding a git repository with the candidate's history, to read only.
 	History *string
 	// Task is the task the change finishes, for a landing's message.
@@ -53,14 +74,18 @@ type Inputs struct {
 	// comparing with nothing.
 	Baseline json.RawMessage
 	// Cache is a directory the steward may keep across runs on this machine. On Land and Ask it may be a
-	// copy that dies with the run, so nothing written there is expected to be there next time.
+	// copy that dies with the run, so nothing written there is expected to be there next time. Under
+	// ReplayNone a step reads nothing from it, and still writes it as the event's rule says.
 	Cache *string
+	// Replay says whether a step may replay a verdict that was kept: ReplayKept, or ReplayNone for a run
+	// that reads nothing kept and runs every unit.
+	Replay Replay
 }
 
 // readInputs reads every STEWARD_ variable by its grammar. A variable set but unreadable is refused,
 // naming it, and never read as unset.
 func readInputs(variables map[string]string, workingDirectory string) (Inputs, error) {
-	inputs := Inputs{Event: EventAsk}
+	inputs := Inputs{Event: EventAsk, Replay: ReplayKept}
 	if value, set := variables[VariableEvent]; set {
 		switch Event(value) {
 		case EventLand, EventFill, EventPush, EventAsk:
@@ -74,6 +99,12 @@ func readInputs(variables map[string]string, workingDirectory string) (Inputs, e
 			return Inputs{}, fmt.Errorf("%s is %q, and a commit is 40 lowercase hex digits", VariableCandidate, value)
 		}
 		inputs.Candidate = new(value)
+	}
+	if value, set := variables[VariableBase]; set {
+		if !isLowercaseHex(value, 40) {
+			return Inputs{}, fmt.Errorf("%s is %q, and a commit is 40 lowercase hex digits", VariableBase, value)
+		}
+		inputs.Base = new(value)
 	}
 	if value, set := variables[VariableHistory]; set {
 		if failure := checkDirectory(VariableHistory, value, workingDirectory); failure != nil {
@@ -104,6 +135,14 @@ func readInputs(variables map[string]string, workingDirectory string) (Inputs, e
 			return Inputs{}, failure
 		}
 		inputs.Cache = new(value)
+	}
+	if value, set := variables[VariableReplay]; set {
+		switch Replay(value) {
+		case ReplayKept, ReplayNone:
+			inputs.Replay = Replay(value)
+		default:
+			return Inputs{}, fmt.Errorf("%s is %q, and a replay is Kept or None", VariableReplay, value)
+		}
 	}
 	return inputs, nil
 }

@@ -18,6 +18,11 @@
                     "Verify": {
                         "steps": [
                             {
+                                "name": "FirstParent",
+                                "phase": "Preflight",
+                                "description": "<any>"
+                            },
+                            {
                                 "name": "Format",
                                 "phase": "Preflight"
                             },
@@ -38,6 +43,11 @@
                     "Measure": {
                         "steps": [
                             {
+                                "name": "FirstParent",
+                                "phase": "Preflight",
+                                "description": "<any>"
+                            },
+                            {
                                 "name": "Quiet",
                                 "phase": "Preflight"
                             },
@@ -54,10 +64,12 @@
                 "inputs": [
                     "STEWARD_EVENT",
                     "STEWARD_CANDIDATE",
+                    "STEWARD_BASE",
                     "STEWARD_HISTORY",
                     "STEWARD_TASK",
                     "STEWARD_BASELINE",
                     "STEWARD_CACHE",
+                    "STEWARD_REPLAY",
                     "EXAMPLE_ROOT"
                 ],
                 "metrics": [

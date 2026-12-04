@@ -13,8 +13,11 @@ import (
 	"github.com/system-inc/steward/go/steward"
 )
 
-// exampleCommit is a commit a runner might hand as its candidate.
-const exampleCommit = "0123456789abcdef0123456789abcdef01234567"
+// exampleCommit is a commit a runner might hand as its candidate, and exampleBase one it might hand as its base.
+const (
+	exampleCommit = "0123456789abcdef0123456789abcdef01234567"
+	exampleBase   = "fedcba9876543210fedcba9876543210fedcba98"
+)
 
 // setup is how one test runs a verb: its arguments, the variables a runner hands it, whether standard
 // output is a terminal, the project's root, a fresh temporary directory when empty, and the fake that runs

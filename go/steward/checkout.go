@@ -22,14 +22,7 @@ func readHead(root string) *string {
 	if !ok {
 		return nil
 	}
-	// A linked worktree keeps its own HEAD and shares the repository's references, named by its commondir.
-	commonDirectory := gitDirectory
-	if text, failure := os.ReadFile(filepath.Join(gitDirectory, "commondir")); failure == nil {
-		commonDirectory = strings.TrimSpace(string(text))
-		if !filepath.IsAbs(commonDirectory) {
-			commonDirectory = filepath.Join(gitDirectory, commonDirectory)
-		}
-	}
+	commonDirectory := commonDirectoryOf(gitDirectory)
 	text, failure := os.ReadFile(filepath.Join(gitDirectory, "HEAD"))
 	if failure != nil {
 		return nil
@@ -78,6 +71,21 @@ func gitDirectoryOf(root string) (string, bool) {
 		named = filepath.Join(root, named)
 	}
 	return named, true
+}
+
+// commonDirectoryOf is the directory holding the repository's shared references and objects: the git
+// directory itself, or for a linked worktree, which keeps its own HEAD and shares the rest, the one its
+// commondir names.
+func commonDirectoryOf(gitDirectory string) string {
+	text, failure := os.ReadFile(filepath.Join(gitDirectory, "commondir"))
+	if failure != nil {
+		return gitDirectory
+	}
+	commonDirectory := strings.TrimSpace(string(text))
+	if !filepath.IsAbs(commonDirectory) {
+		commonDirectory = filepath.Join(gitDirectory, commonDirectory)
+	}
+	return commonDirectory
 }
 
 // readReference reads one reference as git keeps it: a loose file, in the worktree's own git directory or the
