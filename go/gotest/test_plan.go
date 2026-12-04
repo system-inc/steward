@@ -65,6 +65,11 @@ type Plan struct {
 	// in seconds and a red among them stops the run before the rest starts. A race token whose package is here runs in
 	// the first pass too, and so does a sharded package. A package here that isn't in Packages or Races is not run.
 	First []string
+	// Passes are ordered passes run before First and the rest, each only once every pass before it has ended and
+	// nothing is red, so a red in one stops every pass after it through the run's one stop. Each names its own tests
+	// or packages, with their own -run and -skip, and the named tests of earlier passes it waits on. A plan with no
+	// passes runs as it did before they were added.
+	Passes []Pass
 	// Beside runs a pass's jobs side by side, each its own go test, so the pass takes about as long as its longest job.
 	// Unset, they run one after another, and a red stops every job after it before it starts.
 	Beside bool
@@ -90,21 +95,37 @@ type testInvocation struct {
 	packages  []string
 	race      bool
 	run       string
-	sharded   *shardedPackage
-	shard     int
+	skip      string
+	// named is the top-level test a pass's named test runs alone, whose unit is its package and its name.
+	named   string
+	sharded *shardedPackage
+	shard   int
 }
 
 // unitName is a package's unit as one invocation tested it: the import path for the plain run, and after it `-race`
 // and the run's pattern for a race run, so a package's race unit never takes its plain unit's name. A shard's is its
-// package's one unit, whichever tests it ran.
+// package's one unit, whichever tests it ran. A pass's named test is its package and its name, `<package> <Test>`,
+// and a pass's package run with -run or -skip carries them after its import path, so a package two passes run names
+// two units.
 func (invocation testInvocation) unitName(importPath string) string {
 	switch {
-	case !invocation.race:
-		return importPath
-	case invocation.run == "" || invocation.shard > 0:
+	case invocation.named != "":
+		return importPath + " " + invocation.named
+	case invocation.race && (invocation.run == "" || invocation.shard > 0):
 		return importPath + " -race"
+	case invocation.race:
+		return importPath + " -race -run " + invocation.run
+	case invocation.shard > 0:
+		return importPath
 	}
-	return importPath + " -race -run " + invocation.run
+	name := importPath
+	if invocation.run != "" {
+		name += " -run " + invocation.run
+	}
+	if invocation.skip != "" {
+		name += " -skip " + invocation.skip
+	}
+	return name
 }
 
 // testJob is go tests run one after another, as one job of a pass: the plain run, the whole-package race run, or the
@@ -116,8 +137,9 @@ type testJob struct {
 	sharded     *shardedPackage
 }
 
-// testPasses lays the plan out as its passes, each a list of jobs: the first pass, of the packages and race tokens
-// First names, when it names any the plan runs, then the rest. An empty job is left out, and so is an empty pass.
+// testPasses lays the plan out as its passes, each a list of jobs: the plan's ordered passes, in order, then the first
+// pass, of the packages and race tokens First names, when it names any the plan runs, then the rest. An empty job is
+// left out, and so is an empty pass.
 func testPasses(plan Plan) ([][]testJob, error) {
 	if slices.ContainsFunc(plan.Packages, func(importPath string) bool { return importPath == "" }) {
 		return nil, errors.New("gotest: a plan's package is an import path, and one is empty")
@@ -129,6 +151,9 @@ func testPasses(plan Plan) ([][]testJob, error) {
 	}
 	if rowsError := checkShardRows(plan.Shards); rowsError != nil {
 		return nil, rowsError
+	}
+	if passesError := checkPasses(plan); passesError != nil {
+		return nil, passesError
 	}
 	first := func(importPath string) bool { return slices.Contains(plan.First, importPath) }
 	firstPackages, restPackages := []string{}, []string{}
@@ -148,6 +173,11 @@ func testPasses(plan Plan) ([][]testJob, error) {
 		}
 	}
 	passes := [][]testJob{}
+	for _, pass := range plan.Passes {
+		if jobs := orderedPassJobs(plan, pass); len(jobs) > 0 {
+			passes = append(passes, jobs)
+		}
+	}
 	for _, pass := range []struct {
 		prefix   string
 		packages []string
