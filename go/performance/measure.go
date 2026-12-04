@@ -142,7 +142,10 @@ type Measurement struct {
 	// Commit is the commit measured, all 40 lowercase hex digits.
 	Commit  string
 	Machine Machine
+	// Sampler reads how busy the machine is. Nil reads it through DefaultSampler, from Files.
 	Sampler Sampler
+	// Files are where DefaultSampler reads the machine when Sampler is nil. Their zero value is the running system's.
+	Files MachineFiles
 	// Unchanged names the groups nothing changed for against the baseline, such as a program built again to the
 	// same bytes, so they aren't taken and their last numbers carry. A project reads the baseline with Read to decide.
 	Unchanged []string
@@ -194,14 +197,22 @@ func (declaration Declaration) Measure(stepContext *steward.Context, measurement
 		return declaration.finish(stepContext, measurement, previous, nil, "")
 	}
 	cores := measurement.Machine.Cores
-	unsettled, failure := settle(stepContext, measurement.Sampler, cores, declaration.Quiet, measurement.Clock)
+	sampler := measurement.Sampler
+	if sampler == nil {
+		defaulted, failure := DefaultSampler(measurement.Files, measurement.Clock, cores)
+		if failure != nil {
+			return steward.Refuse("the machine can't be read, so it can't be judged quiet: " + failure.Error())
+		}
+		sampler = defaulted
+	}
+	unsettled, failure := settle(stepContext, sampler, cores, declaration.Quiet, measurement.Clock)
 	if failure != nil {
 		return failure
 	}
 	if unsettled != "" {
 		return declaration.finish(stepContext, measurement, previous, nil, unsettled)
 	}
-	watcher := watch(stepContext, measurement.Sampler, cores, declaration.Quiet, measurement.Clock)
+	watcher := watch(stepContext, sampler, cores, declaration.Quiet, measurement.Clock)
 	taken, failure := measurement.Take(stepContext)
 	samples := watcher.stop()
 	if failure != nil {
@@ -230,9 +241,6 @@ func (measurement Measurement) check(declaration Declaration) error {
 		if _, declared := declaration.group(name); !declared {
 			return fmt.Errorf("the measurement names %q unchanged, a group the declaration doesn't hold", name)
 		}
-	}
-	if measurement.Sampler == nil && len(measurement.Unchanged) < len(declaration.Groups) {
-		return errors.New("the measurement has no sampler, and a machine nothing read can't be read as quiet")
 	}
 	return nil
 }

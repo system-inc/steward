@@ -22,13 +22,12 @@ project.Measure = &steward.Verb{Steps: []steward.Step{{Name: "Measure", Phase: r
 		return measured.Measure(stepContext, performance.Measurement{
 			Commit:  commit,
 			Machine: performance.Machine{Name: "bench", Chip: chip, Cores: cores},
-			Sampler: sampler,
 			Take:    take,
 		})
 	}}}}
 ```
 
-`Take` runs the project's own rounds and answers each group's values, one a round, the keys it was taken with (`With`: a toolchain's version, how the program was built, what it checked), its rounds, and the core-seconds its own runs used. `Sampler` reads how many of the machine's cores are busy over a few seconds; the package runs nothing of its own to read a machine, so a test hands a fake and no test reads a real one. `Unchanged` names groups the project knows changed nothing against the baseline, which it reads with `Read`, often by a group's `Subject`, such as the digest of the program measured.
+`Take` runs the project's own rounds and answers each group's values, one a round, the keys it was taken with (`With`: a toolchain's version, how the program was built, what it checked), its rounds, and the core-seconds its own runs used. How busy the machine is, the package reads itself: with no `Sampler` handed, `DefaultSampler` reads the machine's own files, and a project with a better source hands its own `Sampler`, which reads how many of the machine's cores are busy over a couple of seconds. `Unchanged` names groups the project knows changed nothing against the baseline, which it reads with `Read`, often by a group's `Subject`, such as the digest of the program measured.
 
 ## The rules
 
@@ -44,6 +43,20 @@ project.Measure = &steward.Verb{Steps: []steward.Step{{Name: "Measure", Phase: r
 | Storage | the Baseline alone, JSON, kept by the runner and handed back in `STEWARD_BASELINE`. No file is written to the tree, and no comment is read: a Baseline is JSON as Record.md holds it |
 
 The note, how the run compared, is printed on the step's output and kept in the Baseline beside the numbers.
+
+## The default sampler
+
+`DefaultSampler` reads files the system keeps and runs no program. A test hands recorded files through `Measurement.Files`, so no test reads the machine it runs on.
+
+| System | What it reads |
+|---|---|
+| linux | `/proc/stat`, twice, `DefaultInterval` (two seconds) apart. Its cores are the CPU lines it lists, as a machine's logical CPUs. Busy is the whole machine's ticks across the interval less those spent idle or waiting on a disk, over all of them, of those cores. The guest states are already in user and nice, so they aren't counted twice |
+| darwin | nothing. darwin keeps its CPU ticks behind Mach's `host_processor_info`, which the standard library doesn't reach, and the load average sysctl gives lags what runs by about a minute, too slow to judge a run by. A project on darwin hands its own `Sampler`, such as an `iostat` read |
+| any other | nothing |
+
+On a system it can't read, or when `/proc/stat` is missing, doesn't parse, or lists other cores than the machine measured says, the run is refused, exit 2, saying why. It is never read as quiet.
+
+Its thresholds are the quiet's defaults: a quarter of the cores, three minutes to settle, five seconds after a read that failed, and a read over two seconds. A project on schema 4 judged its machine by these same values, so moving to this sampler moves none of its numbers.
 
 ## Schema 5
 
