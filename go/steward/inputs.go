@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/system-inc/steward/go/record"
 )
 
 // Event is why a steward runs, as a runner says it in STEWARD_EVENT.
@@ -125,8 +127,10 @@ func readInputs(variables map[string]string, workingDirectory string) (Inputs, e
 		if failure != nil {
 			return Inputs{}, fmt.Errorf("%s isn't base64: %v", VariableBaseline, failure)
 		}
-		if !json.Valid(decoded) {
-			return Inputs{}, fmt.Errorf("%s is base64, but what it holds isn't JSON", VariableBaseline)
+		// The record's own reader, not encoding/json's, which lets a duplicate key or a lone surrogate through:
+		// what a Baseline held is handed back here, and is held to the grammar Record.md wrote it in.
+		if !record.ValidJSON(decoded) {
+			return Inputs{}, fmt.Errorf("%s is base64, but what it holds isn't JSON as Record.md reads it: one value, valid UTF-8, no duplicate key, no lone surrogate", VariableBaseline)
 		}
 		inputs.Baseline = json.RawMessage(decoded)
 	}
