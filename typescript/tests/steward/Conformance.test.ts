@@ -23,6 +23,10 @@ import { fakeClock, MemorySink } from '../support/Harness.ts';
 import type { Value } from '../support/Values.ts';
 import { caseNames, conformanceDirectory, describe, matches, member, valueOf, ValueList, ValueObject } from '../support/Values.ts';
 
+// The keys whose value a fixture may leave to the implementation's own wording with `<any>`: an End's reason, a
+// Finding's or a Failure's message, and a declared step's description, as conformance/README.md allows.
+const wildcardKeys: ReadonlySet<string> = new Set(['reason', 'message', 'description']);
+
 // Bounds how long WaitForDeadline waits, so a skeleton that never aborts a step fails its case rather than hanging the
 // suite.
 const deadlineGuardMilliseconds = 60000;
@@ -84,7 +88,7 @@ describeSuite('the verbs conformance cases', function () {
             const actualRecord = readRunRecord(argumentsGiven, workingDirectory, output, exit);
             const wantRecord = masked(member(expected, 'record') ?? null);
             const gotRecord = masked(actualRecord);
-            expect(matches(wantRecord, gotRecord), 'record differs\n got: ' + describe(gotRecord) + '\nwant: ' + describe(wantRecord) + saying).toBe(true);
+            expect(matches(wantRecord, gotRecord, wildcardKeys), 'record differs\n got: ' + describe(gotRecord) + '\nwant: ' + describe(wantRecord) + saying).toBe(true);
             const expectedFiles = member(expected, 'files');
             if(expectedFiles !== undefined) {
                 const actualFiles = filesUnder(workingDirectory);

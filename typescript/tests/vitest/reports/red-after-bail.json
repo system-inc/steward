@@ -1,23 +1,42 @@
 {
-    "numTotalTestSuites": 5,
-    "numPassedTestSuites": 3,
+    "numTotalTestSuites": 3,
+    "numPassedTestSuites": 2,
     "numFailedTestSuites": 1,
-    "numTotalTests": 2,
-    "numPassedTests": 0,
+    "numPendingTestSuites": 0,
+    "numTotalTests": 6,
+    "numPassedTests": 2,
     "numFailedTests": 1,
-    "numPendingTests": 1,
+    "numPendingTests": 3,
+    "numTodoTests": 0,
+    "snapshot": {
+        "added": 0,
+        "failure": false,
+        "filesAdded": 0,
+        "filesRemoved": 0,
+        "filesRemovedList": [],
+        "filesUnmatched": 0,
+        "filesUpdated": 0,
+        "matched": 0,
+        "total": 0,
+        "unchecked": 0,
+        "uncheckedKeysByFile": [],
+        "unmatched": 0,
+        "updated": 0,
+        "didUpdate": false
+    },
+    "startTime": 1796388481489,
     "success": false,
     "testResults": [
         {
             "assertionResults": [
                 {
                     "ancestorTitles": [],
-                    "fullName": "fails here",
+                    "fullName": "fails late",
                     "status": "failed",
-                    "title": "fails here",
-                    "duration": 4.36,
+                    "title": "fails late",
+                    "duration": 255.020917,
                     "failureMessages": [
-                        "AssertionError: expected 1 to be 2 // Object.is equality\n    at {root}/tests/bad.test.ts:2:38\n    at file://{root}/node_modules/runner/chunk.js:302:11"
+                        "AssertionError: expected 1 to be 2 // Object.is equality\n    at {root}/tests/a.test.ts:2:102\n    at async file://{root}/node_modules/.pnpm/@vitest+runner@4.1.11/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20"
                     ],
                     "location": {
                         "line": 2,
@@ -25,51 +44,22 @@
                     },
                     "meta": {},
                     "tags": []
-                },
-                {
-                    "ancestorTitles": [],
-                    "fullName": "passes",
-                    "status": "pending",
-                    "title": "passes",
-                    "failureMessages": [],
-                    "location": {
-                        "line": 3,
-                        "column": 1
-                    },
-                    "meta": {},
-                    "tags": []
                 }
             ],
-            "startTime": 1796386607044,
-            "endTime": 1796386607049.1155,
+            "startTime": 1796388481587,
+            "endTime": 1796388481842.021,
             "status": "failed",
             "message": "",
-            "name": "{root}/tests/bad.test.ts"
-        },
-        {
-            "assertionResults": [],
-            "startTime": 1796386606814,
-            "endTime": 1796386606814,
-            "status": "passed",
-            "message": "",
-            "name": "{root}/tests/broken.test.ts"
-        },
-        {
-            "assertionResults": [],
-            "startTime": 1796386606814,
-            "endTime": 1796386606814,
-            "status": "passed",
-            "message": "",
-            "name": "{root}/tests/good.test.ts"
+            "name": "{root}/tests/a.test.ts"
         },
         {
             "assertionResults": [
                 {
                     "ancestorTitles": [],
-                    "fullName": "ran before the red",
+                    "fullName": "first",
                     "status": "passed",
-                    "title": "ran before the red",
-                    "duration": 1.5,
+                    "title": "first",
+                    "duration": 0.45733300000000554,
                     "failureMessages": [],
                     "location": {
                         "line": 2,
@@ -80,9 +70,59 @@
                 },
                 {
                     "ancestorTitles": [],
-                    "fullName": "stopped by the red",
-                    "status": "pending",
-                    "title": "stopped by the red",
+                    "fullName": "second",
+                    "status": "skipped",
+                    "title": "second",
+                    "duration": 256.042875,
+                    "failureMessages": [],
+                    "location": {
+                        "line": 3,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                },
+                {
+                    "ancestorTitles": [],
+                    "fullName": "third",
+                    "status": "skipped",
+                    "title": "third",
+                    "failureMessages": [],
+                    "location": {
+                        "line": 4,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                }
+            ],
+            "startTime": 1796388481588,
+            "endTime": 1796388481588.4573,
+            "status": "passed",
+            "message": "",
+            "name": "{root}/tests/b.test.ts"
+        },
+        {
+            "assertionResults": [
+                {
+                    "ancestorTitles": [],
+                    "fullName": "on purpose",
+                    "status": "skipped",
+                    "title": "on purpose",
+                    "failureMessages": [],
+                    "location": {
+                        "line": 2,
+                        "column": 6
+                    },
+                    "meta": {},
+                    "tags": []
+                },
+                {
+                    "ancestorTitles": [],
+                    "fullName": "passes",
+                    "status": "passed",
+                    "title": "passes",
+                    "duration": 0.46104199999999196,
                     "failureMessages": [],
                     "location": {
                         "line": 3,
@@ -92,11 +132,11 @@
                     "tags": []
                 }
             ],
-            "startTime": 1796386607044,
-            "endTime": 1796386607046,
+            "startTime": 1796388481588,
+            "endTime": 1796388481588.461,
             "status": "passed",
             "message": "",
-            "name": "{root}/tests/interrupted.test.ts"
+            "name": "{root}/tests/c.test.ts"
         }
     ]
 }

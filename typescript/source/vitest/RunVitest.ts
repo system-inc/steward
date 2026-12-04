@@ -12,6 +12,7 @@ import type { StepOutcome } from '../record/Objects.ts';
 import { relativeToRoots } from '../record/Roots.ts';
 import { isRelativePath } from '../record/Shape.ts';
 import type { Context } from '../steward/Context.ts';
+import { StepFailed } from '../steward/Outcomes.ts';
 import type { ToolResult } from '../steward/Tools.ts';
 
 // How many failed tests get a Failure of their own; the rest are named in one more, so a run whose every test failed
@@ -59,15 +60,28 @@ export interface VitestRan {
     readonly tool: ToolResult;
 }
 
+// What runVitest throws once a red run's Failures are recorded: a StepFailed, so the step ends Failed with those
+// Failures alone and a caller that would go on to publish or land stops here, holding what the run read.
+export class VitestRed extends StepFailed {
+    readonly ran: VitestRan;
+
+    constructor(ran: VitestRan) {
+        super();
+        this.name = 'VitestRed';
+        this.ran = ran;
+    }
+}
+
 // Runs vitest once as the step's tool, with its JSON report written to a directory of its own, and reads the report:
 // each test file a unit, Passed when every test it holds ran and none failed, Failed when a test failed or the file
-// failed outside any test, and Skipped when it judged nothing, holding no test that ran. Once the run has gone red,
-// failing fast, a file that names a test that never ran, or none at all, is Skipped, never Passed: vitest reports a
-// file it stopped before as passed with no tests. Each unit is written to the record once, then a Failure for each
-// failed test, up to 20, and one for each file that failed outside a test. A run whose exit says it failed when no file
-// says so is red of its own, and so is a report that can't be read: each writes a Failure in vitest's own words.
+// failed outside any test, and Skipped when it judged nothing or wasn't judged whole. Each unit is written to the
+// record once, then a Failure for each failed test, up to 20, and one for each file that failed outside a test. A run
+// whose exit says it failed when no file says so is red of its own, and so is a report that can't be read: each writes
+// a Failure in vitest's own words.
 //
-// runTool's own refusals and stops propagate: vitest not found refuses the run, and the verb's deadline stops it.
+// It answers only a green run. A red one throws VitestRed once its Failures are recorded, so the step stops there, as
+// a caller that goes on to publish or land after its tests must. runTool's own refusals and stops propagate: vitest not
+// found refuses the run, and the verb's deadline stops it.
 export async function runVitest(context: Context, plan: VitestPlan): Promise<VitestRan> {
     const reportDirectory = NodeFileSystem.mkdtempSync(NodePath.join(NodeOperatingSystem.tmpdir(), 'steward-vitest-'));
     try {
@@ -102,7 +116,7 @@ export async function runVitest(context: Context, plan: VitestPlan): Promise<Vit
                 ...(lines === undefined ? {} : { lines: lines }),
                 rerun: shellCommand([...rerunPrefix(plan), ...(plan.arguments ?? [])]),
             });
-            return { units: [], red: red, tool: tool };
+            throw new VitestRed({ units: [], red: red, tool: tool });
         }
         return reading.read(report, tool);
     }
@@ -165,6 +179,10 @@ class ReportReading {
                 }
             }
         }
+        // Once the run is red, failing fast, vitest stops what it hadn't finished and reports each test it cut off as
+        // skipped, the same as one skipped on purpose, so no file holding a skipped test can be told whole.
+        const success = memberOf(report, 'success');
+        const red = files.some(fileFailed) || tool.failed() || (success?.kind === 'Boolean' && !success.value);
         const units: VitestUnit[] = [];
         const written = new Set<string>();
         for(const file of files) {
@@ -172,7 +190,7 @@ class ReportReading {
                 continue;
             }
             written.add(file.name);
-            const unit = unitOf(file);
+            const unit = unitOf(file, red);
             units.push(unit);
             const slowest = slowestOf(file);
             this.context.unit({ name: unit.name, outcome: unit.outcome, seconds: unit.seconds, ...(slowest === undefined ? {} : { slowest: slowest }) });
@@ -180,7 +198,7 @@ class ReportReading {
         this.context.count('tests passed', units.reduce((total, unit) => total + unit.passed, 0));
         this.context.count('tests failed', units.reduce((total, unit) => total + unit.failed, 0));
 
-        let red: string | undefined;
+        let redReason: string | undefined;
         let shown = 0;
         let notShown = 0;
         for(const file of files) {
@@ -196,8 +214,8 @@ class ReportReading {
             if(fileFailed(file) && failedTests.length === 0) {
                 this.writeFileFailure(file);
             }
-            if(fileFailed(file) && red === undefined) {
-                red = file.name + ' failed';
+            if(fileFailed(file) && redReason === undefined) {
+                redReason = file.name + ' failed';
             }
         }
         if(notShown > 0) {
@@ -206,16 +224,19 @@ class ReportReading {
                 rerun: shellCommand([...rerunPrefix(this.plan), ...(this.plan.arguments ?? [])]),
             });
         }
-        if(red === undefined && tool.failed()) {
-            red = 'vitest exited ' + String(tool.exitCode) + ' and no test file says why';
+        if(redReason === undefined && red) {
+            redReason = 'vitest exited ' + String(tool.exitCode) + ' and no test file says why';
             const lines = tool.lines();
             this.context.failure({
-                message: red,
+                message: redReason,
                 ...(lines === undefined ? {} : { lines: lines }),
                 rerun: shellCommand([...rerunPrefix(this.plan), ...(this.plan.arguments ?? [])]),
             });
         }
-        return { units: units, red: red, tool: tool };
+        if(redReason !== undefined) {
+            throw new VitestRed({ units: units, red: redReason, tool: tool });
+        }
+        return { units: units, red: undefined, tool: tool };
     }
 
     reportedFile(item: JsonObject): ReportedFile {
@@ -280,11 +301,11 @@ function fileFailed(file: ReportedFile): boolean {
     return file.status === 'failed' || file.tests.some((test) => test.status === 'failed');
 }
 
-// A file's unit. Failed when it failed; otherwise Passed only when a test of it passed and every test it holds either
-// ran or was skipped on purpose, and Skipped when it judged nothing or wasn't judged whole. Past the first red vitest
-// stops what it hadn't finished, and reports a file it never started as passed with no tests and a test it never ran
-// as pending, so neither reads as a pass.
-function unitOf(file: ReportedFile): VitestUnit {
+// A file's unit. Failed when it failed; otherwise Passed only when a test of it passed and every test it holds ran or,
+// on a green run, was skipped on purpose, and Skipped when it judged nothing or wasn't judged whole. Past the first red
+// vitest stops what it hadn't finished, reporting a file it never started as passed with no tests and each test it cut
+// off as skipped, so on a red run a file holding any test that didn't run reads Skipped.
+function unitOf(file: ReportedFile, red: boolean): VitestUnit {
     const passed = file.tests.filter((test) => test.status === 'passed').length;
     const failed = file.tests.filter((test) => test.status === 'failed').length;
     const neverRan = file.tests.filter((test) => test.status !== 'passed' && test.status !== 'failed' && test.status !== 'skipped' && test.status !== 'todo').length;
@@ -292,7 +313,7 @@ function unitOf(file: ReportedFile): VitestUnit {
     if(fileFailed(file)) {
         outcome = 'Failed';
     }
-    else if(passed === 0 || neverRan > 0) {
+    else if(passed === 0 || neverRan > 0 || (red && passed + failed < file.tests.length)) {
         outcome = 'Skipped';
     }
     return { name: file.name, outcome: outcome, seconds: file.seconds, passed: passed, failed: failed, notRun: file.tests.length - passed - failed };

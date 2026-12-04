@@ -458,7 +458,9 @@ function parseFrame(line: string): { readonly objectNumber: number; readonly pie
         return undefined;
     }
     const encoded = pieces.rest;
-    if(piece.number > pieces.number || encoded === '' || !/^[A-Za-z0-9+/=]+$/u.test(encoded)) {
+    // The piece is held to at most the pieces by their digits, since numbers past 2^53 differ there though a float can't
+    // tell them apart.
+    if(compareDecimals(piece.digits, pieces.digits) > 0 || encoded === '' || !/^[A-Za-z0-9+/=]+$/u.test(encoded)) {
         return undefined;
     }
     const decoded = Buffer.from(encoded, 'base64');
@@ -497,17 +499,18 @@ function parseEndLine(line: string): { readonly count: number; readonly digest: 
     return { count: count, digest: digest };
 }
 
-// Reads a decimal of 1 or more with no leading zero, up to separator.
-function cutPositive(text: string, separator: string): { readonly number: number; readonly rest: string } | undefined {
+// Reads a decimal of 1 or more with no leading zero, up to separator, as a number and as its digits.
+function cutPositive(text: string, separator: string): { readonly number: number; readonly digits: string; readonly rest: string } | undefined {
     const index = text.indexOf(separator);
     if(index < 0) {
         return undefined;
     }
-    const number = parsePositive(text.slice(0, index));
+    const digits = text.slice(0, index);
+    const number = parsePositive(digits);
     if(number === undefined) {
         return undefined;
     }
-    return { number: number, rest: text.slice(index + 1) };
+    return { number: number, digits: heldDigits(digits), rest: text.slice(index + 1) };
 }
 
 // Reads a decimal of 1 or more with no leading zero. A number past what a float holds exactly is held at the largest
@@ -516,8 +519,25 @@ function parsePositive(digits: string): number | undefined {
     if(!/^[1-9][0-9]*$/u.test(digits)) {
         return undefined;
     }
-    if(digits.length > 15) {
+    if(compareDecimals(digits, String(Number.MAX_SAFE_INTEGER)) > 0) {
         return Number.MAX_SAFE_INTEGER;
     }
     return Number(digits);
+}
+
+// The largest number every implementation holds a frame's numbers to: a 64-bit signed integer's, at which Go's reader
+// holds anything larger.
+const largestHeldDigits = '9223372036854775807';
+
+// Digits held at largestHeldDigits, so two numbers compare as every implementation compares them.
+function heldDigits(digits: string): string {
+    return compareDecimals(digits, largestHeldDigits) > 0 ? largestHeldDigits : digits;
+}
+
+// Compares two decimals of digits alone with no leading zero, exactly, at any length: below zero when first is less.
+function compareDecimals(first: string, second: string): number {
+    if(first.length !== second.length) {
+        return first.length - second.length;
+    }
+    return first < second ? -1 : first > second ? 1 : 0;
 }

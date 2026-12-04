@@ -51,6 +51,21 @@ export function fromProcess(): Environment {
             find: (name) => findOnPath(name, process.env['PATH']),
             run: runToolCommand,
         },
+        crashes: { listen: listenForCrashes },
+    };
+}
+
+// Hands each exception nothing caught and each rejection nothing handled to onCrash, in place of the process dying
+// with a record cut off, and answers how to stop.
+function listenForCrashes(onCrash: (error: unknown) => void): () => void {
+    const heard = function (error: unknown): void {
+        onCrash(error);
+    };
+    process.on('uncaughtException', heard);
+    process.on('unhandledRejection', heard);
+    return function (): void {
+        process.off('uncaughtException', heard);
+        process.off('unhandledRejection', heard);
     };
 }
 

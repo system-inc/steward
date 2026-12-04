@@ -93,4 +93,12 @@ export interface Environment {
     // Runs the outside programs a step runs through Context.runTool. Absent runs nothing, and a step that asks is
     // refused, so a test's Environment never starts a real program unless it hands a fake.
     readonly tools?: ToolRunner;
+    // Hears what crashes outside any promise a step returns: an exception nothing caught, a rejection nothing handled,
+    // a timer that throws. fromProcess listens to the process for them; absent hears nothing.
+    readonly crashes?: CrashWatch;
+}
+
+// Hears the crashes no step's own promise holds. listen starts handing each crash to onCrash and answers how to stop.
+export interface CrashWatch {
+    readonly listen: (onCrash: (error: unknown) => void) => () => void;
 }

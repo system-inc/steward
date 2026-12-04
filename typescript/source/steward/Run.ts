@@ -69,7 +69,19 @@ export async function run(project: Project, argumentsGiven: ReadonlyArray<string
     opened.writer.setRoots(roots);
 
     const verbRun = new VerbRun(project, environment, output, opened.writer, parsed, parsed.verb, roots);
-    let outcome = await verbRun.execute();
+    // A crash no step's promise holds fails the step it happens in, or, outside any step, the run, which still ends with
+    // its End rather than a record cut off.
+    const stopListening = environment.crashes?.listen((error) => verbRun.crashed(error));
+    let outcome: Outcome;
+    try {
+        outcome = await verbRun.execute();
+        if(outcome === 'Passed' && verbRun.crashedOutside) {
+            outcome = 'Failed';
+        }
+    }
+    finally {
+        stopListening?.();
+    }
     if(outcome === 'Passed' && verbRun.recordFailure !== undefined) {
         outcome = 'Failed';
     }
@@ -157,7 +169,32 @@ function openRecord(
 }
 
 // How a step's run settled: it returned a verdict, it threw, or the verb's deadline passed first.
-type StepSettled = { readonly kind: 'Returned'; readonly verdict: StepVerdict | undefined } | { readonly kind: 'Threw'; readonly thrown: unknown } | { readonly kind: 'Deadline' };
+type StepSettled =
+    | { readonly kind: 'Returned'; readonly verdict: StepVerdict | undefined }
+    | { readonly kind: 'Threw'; readonly thrown: unknown }
+    | { readonly kind: 'Deadline' }
+    | { readonly kind: 'Crashed'; readonly error: unknown };
+
+// The longest delay one timer holds; Node runs a longer one at once.
+const timerMillisecondsMost = 2147483647;
+
+// Calls done after milliseconds, chaining timers past the longest one holds, and answers how to cancel it.
+function after(milliseconds: number, done: () => void): () => void {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = function (left: number): void {
+        timer = setTimeout(function () {
+            if(left > timerMillisecondsMost) {
+                wait(left - timerMillisecondsMost);
+                return;
+            }
+            done();
+        }, Math.min(left, timerMillisecondsMost));
+    };
+    wait(milliseconds);
+    return function (): void {
+        clearTimeout(timer);
+    };
+}
 
 // One run of one verb: what it was asked, where its record goes, and what its steps left for after the last of them.
 class VerbRun implements RunState {
@@ -176,6 +213,10 @@ class VerbRun implements RunState {
     // The first object the skeleton couldn't write. A record that doesn't read whole is no record, so a run that would
     // pass doesn't.
     recordFailure: unknown = undefined;
+    // Hands a crash to the step running now, and is absent between steps.
+    stepCrashed: ((error: unknown) => void) | undefined = undefined;
+    // Whether a crash came while no step ran: the run then ends Failed, whatever its steps said.
+    crashedOutside = false;
     // Why a run that judged nothing ended: the first refusal, hold or deadline, written as End's reason, since such a
     // run has no Failure to say it.
     endReason: string | undefined = undefined;
@@ -194,6 +235,18 @@ class VerbRun implements RunState {
         this.held = invocation.held;
         this.roots = roots;
         this.started = environment.now();
+    }
+
+    // Hands a crash no step's promise held to the step running now, or, between steps, fails the run.
+    crashed(error: unknown): void {
+        if(this.stepCrashed !== undefined) {
+            this.stepCrashed(error);
+            return;
+        }
+        if(!this.crashedOutside) {
+            this.crashedOutside = true;
+            writeText(this.environment.standardError, 'steward ' + this.invocation.word + ': crashed outside any step, so the run fails: ' + this.relative(messageOf(error)) + '\n');
+        }
     }
 
     // Keeps the first reason a run ended without judging, and later ones only on standard error.
@@ -279,14 +332,17 @@ class VerbRun implements RunState {
         const steps = orderedSteps(held, this.inputs.event === 'Land' && this.inputs.base !== undefined);
         const verbController = new AbortController();
         const deadline = held.deadlineMilliseconds;
-        const timer = deadline !== undefined && deadline > 0 ? setTimeout(() => verbController.abort(new Error('the deadline passed')), deadline) : undefined;
+        const cancelDeadline = deadline !== undefined && deadline > 0 ? after(deadline, () => verbController.abort(new Error('the deadline passed'))) : undefined;
         try {
             await this.writeMachine(verbController.signal);
 
             let outcome: Outcome = 'Passed';
             for(const step of steps) {
+                if(outcome === 'Passed' && this.crashedOutside) {
+                    outcome = 'Failed';
+                }
                 if(outcome !== 'Passed') {
-                    this.skip(step, 'an earlier step ended the run');
+                    this.skip(step, this.crashedOutside ? 'the steward crashed outside any step' : 'an earlier step ended the run');
                 }
                 else if(this.inputs.event === 'Fill' && step.phase === 'Measure') {
                     this.skip(step, 'a fill measures nothing');
@@ -324,7 +380,7 @@ class VerbRun implements RunState {
             return outcome;
         }
         finally {
-            clearTimeout(timer);
+            cancelDeadline?.();
         }
     }
 
@@ -375,8 +431,12 @@ class VerbRun implements RunState {
             }
             signal.addEventListener('abort', stopWaiting, { once: true });
         });
-        const first = await Promise.race([settled, deadlinePassed]);
+        const crashed = new Promise<StepSettled>((resolve) => {
+            this.stepCrashed = (error: unknown): void => resolve({ kind: 'Crashed', error: error });
+        });
+        const first = await Promise.race([settled, deadlinePassed, crashed]);
         signal.removeEventListener('abort', stopWaiting);
+        this.stepCrashed = undefined;
         // A step that gave up because the deadline aborted its signal timed out, whatever it threw.
         const timedOut = first.kind === 'Deadline' || (first.kind === 'Threw' && signal.aborted);
         // A step cut off by the deadline may still be running; from here it writes nothing more.
@@ -390,6 +450,13 @@ class VerbRun implements RunState {
             writeText(this.environment.standardError, 'steward ' + this.invocation.word + ': the deadline of ' + deadlineText + ' passed during ' + plain(step.name) + '\n');
             this.because('the deadline of ' + deadlineText + ' passed during ' + step.name);
             return 'TimedOut';
+        }
+        if(first.kind === 'Crashed') {
+            // The crash came from code the step started and left running, a timer or a promise no one awaited, so the step
+            // didn't do its whole job, whatever it would have answered.
+            this.writeFailure(step, 'the step crashed outside its own work: ' + messageOf(first.error));
+            this.endStep(step, 'Failed', seconds, '');
+            return 'Failed';
         }
         if(first.kind === 'Threw' && first.thrown instanceof Refuse) {
             // A refusal judged nothing, so the step is Skipped rather than Failed, and the run is Refused.
@@ -412,6 +479,12 @@ class VerbRun implements RunState {
             // A run that reads nothing kept has no verdict to replay, so a step that says it replayed one judged nothing
             // this run can trust, and fails closed.
             this.writeFailure(step, 'the step says its verdict was replayed, and ' + VariableReplay + ' is None, so nothing kept may be replayed');
+            this.endStep(step, 'Failed', seconds, '');
+            return 'Failed';
+        }
+        if(first.kind === 'Returned' && first.verdict !== undefined && first.verdict !== 'Passed' && first.verdict !== 'Replayed') {
+            // A caller the compiler didn't check, such as plain JavaScript, can answer anything; only a verdict passes.
+            this.writeFailure(step, 'the step answered ' + JSON.stringify(String(first.verdict)) + ", which is no verdict: a step answers Passed, Replayed or nothing");
             this.endStep(step, 'Failed', seconds, '');
             return 'Failed';
         }

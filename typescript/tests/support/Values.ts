@@ -66,18 +66,20 @@ export function readValue(path: string): Value {
     return parseValue(NodeFileSystem.readFileSync(path, 'utf8'), path);
 }
 
-// Whether two values are equal, except that the expected text AnyText matches any text that isn't empty.
-export function matches(expected: Value, actual: Value): boolean {
-    if(expected === AnyText) {
+// Whether two values are equal. The expected text AnyText matches any text that isn't empty, and only as the value of
+// a key in wildcardKeys, the places a fixture may leave wording to the implementation; by default it matches only
+// itself.
+export function matches(expected: Value, actual: Value, wildcardKeys: ReadonlySet<string> = new Set(), key: string = ''): boolean {
+    if(expected === AnyText && wildcardKeys.has(key)) {
         return typeof actual === 'string' && actual !== '';
     }
     if(expected instanceof ValueObject) {
         if(!(actual instanceof ValueObject) || actual.members.size !== expected.members.size) {
             return false;
         }
-        for(const [key, entry] of expected.members) {
-            const other = actual.members.get(key);
-            if(other === undefined || !matches(entry, other)) {
+        for(const [memberKey, entry] of expected.members) {
+            const other = actual.members.get(memberKey);
+            if(other === undefined || !matches(entry, other, wildcardKeys, memberKey)) {
                 return false;
             }
         }
@@ -89,7 +91,7 @@ export function matches(expected: Value, actual: Value): boolean {
         }
         return expected.items.every(function (entry, index) {
             const other = actual.items[index];
-            return other !== undefined && matches(entry, other);
+            return other !== undefined && matches(entry, other, wildcardKeys, key);
         });
     }
     return expected === actual;

@@ -14,7 +14,7 @@ import type { Project } from '../../source/steward/Project.ts';
 import { run } from '../../source/steward/Run.ts';
 import type { ToolCommand, ToolRunner } from '../../source/steward/Tools.ts';
 import type { VitestPlan, VitestRan } from '../../source/vitest/RunVitest.ts';
-import { runVitest } from '../../source/vitest/RunVitest.ts';
+import { runVitest, VitestRed } from '../../source/vitest/RunVitest.ts';
 import { fakeClock, MemorySink } from '../support/Harness.ts';
 
 const scratch = NodeFileSystem.mkdtempSync(NodePath.join(NodeOperatingSystem.tmpdir(), 'steward-vitest-kit-'));
@@ -37,6 +37,8 @@ interface KitRan {
     readonly ran: VitestRan | undefined;
     readonly commands: ReadonlyArray<ToolCommand>;
     readonly standardError: string;
+    readonly redThrown: boolean;
+    readonly afterwards: boolean;
 }
 
 async function runKit(fake: FakeVitest, plan: VitestPlan, onPath: boolean): Promise<KitRan> {
@@ -56,6 +58,9 @@ async function runKit(fake: FakeVitest, plan: VitestPlan, onPath: boolean): Prom
         },
     };
     let ran: VitestRan | undefined;
+    // Whether the kit threw VitestRed, and whether the step went on past it to what a red run must not reach.
+    let redThrown = false;
+    let afterwards = false;
     const project: Project = {
         name: 'example',
         verify: {
@@ -64,7 +69,17 @@ async function runKit(fake: FakeVitest, plan: VitestPlan, onPath: boolean): Prom
                     name: 'Tests',
                     phase: 'Test',
                     run: async function (context) {
-                        ran = await runVitest(context, plan);
+                        try {
+                            ran = await runVitest(context, plan);
+                        }
+                        catch(error) {
+                            if(error instanceof VitestRed) {
+                                ran = error.ran;
+                                redThrown = true;
+                            }
+                            throw error;
+                        }
+                        afterwards = true;
                         return undefined;
                     },
                 },
@@ -86,7 +101,15 @@ async function runKit(fake: FakeVitest, plan: VitestPlan, onPath: boolean): Prom
     if(result.answer !== 'Read') {
         throw new Error("the run's record doesn't read: " + result.refusal.message);
     }
-    return { exit: exit, objects: result.objects.map((read) => read.object), ran: ran, commands: commands, standardError: standardError.text() };
+    return {
+        exit: exit,
+        objects: result.objects.map((read) => read.object),
+        ran: ran,
+        commands: commands,
+        standardError: standardError.text(),
+        redThrown: redThrown,
+        afterwards: afterwards,
+    };
 }
 
 function unitsOf(objects: ReadonlyArray<RecordObject>): UnitEnded[] {
@@ -138,19 +161,19 @@ describe('runVitest', function () {
         expect(kit.ran?.red).toBeUndefined();
     });
 
-    // Failing fast, vitest stops at the first red and reports the files it never started as passed with no tests,
-    // and the tests it never ran as pending; none of them reads as a pass, not even a file some of whose tests passed
-    // before the red stopped the rest.
+    // Failing fast, vitest stops at the first red and reports each test it cut off as skipped and its file as passed,
+    // the same as a test skipped on purpose, in this report captured from vitest 4.1.11 under --bail=1. On a red run no
+    // file holding a test that didn't run reads as a pass: not b, whose first test passed before the red cut off the
+    // rest, and not c, whose one skipped test can't be told from one cut off.
     test('reads what a red run stopped before as Skipped, never Passed', async function () {
         const kit = await runKit({ report: 'red-after-bail.json', exitCode: 1 }, {}, true);
         expect(kit.exit).toBe(1);
         expect(unitsOf(kit.objects).map((unit) => [unit.name, unit.outcome])).toEqual([
-            ['tests/bad.test.ts', 'Failed'],
-            ['tests/broken.test.ts', 'Skipped'],
-            ['tests/good.test.ts', 'Skipped'],
-            ['tests/interrupted.test.ts', 'Skipped'],
+            ['tests/a.test.ts', 'Failed'],
+            ['tests/b.test.ts', 'Skipped'],
+            ['tests/c.test.ts', 'Skipped'],
         ]);
-        expect(kit.ran?.red).toBe('tests/bad.test.ts failed');
+        expect(kit.ran?.red).toBe('tests/a.test.ts failed');
     });
 
     // The red test's Failure says the file, the test, its line, the assertion's first line, its own lines with the
@@ -160,13 +183,13 @@ describe('runVitest', function () {
         const failures = failuresOf(kit.objects);
         expect(failures).toHaveLength(1);
         const failure = failures[0];
-        expect(failure?.where).toBe('tests/bad.test.ts');
-        expect(failure?.test).toBe('fails here');
-        expect(failure?.file).toBe('tests/bad.test.ts');
+        expect(failure?.where).toBe('tests/a.test.ts');
+        expect(failure?.test).toBe('fails late');
+        expect(failure?.file).toBe('tests/a.test.ts');
         expect(failure?.line).toBe(2);
         expect(failure?.message).toBe('AssertionError: expected 1 to be 2 // Object.is equality');
-        expect(failure?.lines).toContain('    at tests/bad.test.ts:2:38');
-        expect(failure?.rerun).toBe("pnpm vitest run tests/bad.test.ts --testNamePattern '^fails here$'");
+        expect(failure?.lines?.some((line) => line.startsWith('    at tests/a.test.ts:2:'))).toBe(true);
+        expect(failure?.rerun).toBe("pnpm vitest run tests/a.test.ts --testNamePattern '^fails late$'");
     });
 
     // A file that fails before any test runs, as one that doesn't load does, says why in a Failure of its own.
@@ -224,5 +247,25 @@ describe('runVitest', function () {
     test('writes each unit once', async function () {
         const kit = await runKit({ report: 'named-twice.json', exitCode: 0 }, {}, true);
         expect(unitsOf(kit.objects).map((unit) => unit.name)).toEqual(['tests/good.test.ts']);
+    });
+});
+
+describe('a red run', function () {
+    // A red run throws VitestRed once its Failures are recorded, so a step that goes on to publish or land after its
+    // tests stops there, and the step ends Failed with the tests' own Failures and no other.
+    test('stops the step that ran it', async function () {
+        const red = await runKit({ report: 'red-after-bail.json', exitCode: 1 }, {}, true);
+        expect(red.redThrown).toBe(true);
+        expect(red.afterwards).toBe(false);
+        expect(failuresOf(red.objects)).toHaveLength(1);
+        const green = await runKit({ report: 'green.json', exitCode: 0 }, {}, true);
+        expect(green.redThrown).toBe(false);
+        expect(green.afterwards).toBe(true);
+    });
+
+    // A green run keeps a test skipped on purpose as no reason to doubt its file: only a red run cuts tests off.
+    test('reads a file with a test skipped on purpose as passed when the run is green', async function () {
+        const kit = await runKit({ report: 'green.json', exitCode: 0 }, {}, true);
+        expect(unitsOf(kit.objects).find((unit) => unit.name === 'tests/good.test.ts')?.outcome).toBe('Passed');
     });
 });

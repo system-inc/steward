@@ -11,7 +11,7 @@ import type { ByteSink, RecordWriter } from '../record/Writer.ts';
 import type { Invocation } from './Arguments.ts';
 import type { Inputs } from './Inputs.ts';
 import { VariableReplay } from './Inputs.ts';
-import { StepEnded, StepFailed } from './Outcomes.ts';
+import { messageOf, StepEnded, StepFailed } from './Outcomes.ts';
 import type { Environment, Project, Step } from './Project.ts';
 import type { Tool } from './Tools.ts';
 import { awaitOutput, DefaultHeldOutputBoundMilliseconds, RootLines, TailBuffer, ToolOutputKept, ToolResult, toolDirectory, toolVariables } from './Tools.ts';
@@ -126,8 +126,11 @@ export class Context {
     // its caller, uses fail instead, whose answer stops the caller.
     failure(failure: Omit<Failure, 'type' | 'step'>): void {
         const written: Failure = { ...failure, type: 'Failure', step: this.step.name };
+        // The step fails even when the writer refuses the Failure, so a step that catches the refusal still can't pass.
+        if(!this.ended) {
+            this.failed = true;
+        }
         this.write(written);
-        this.failed = true;
         this.run.tellFailure(written);
     }
 
@@ -332,6 +335,10 @@ export class Context {
 
         const kept = new TailBuffer(ToolOutputKept);
         const said = new RootLines(this.run.roots, kept, this.standardError);
+        // A sink the step hands in may throw, and a runner writes to it as the tool's output arrives, where a throw would
+        // reach no one; the first throw is kept and said once the tool has ended.
+        const output = new GuardedSink(tool.standardOutput ?? said);
+        const errors = new GuardedSink(said);
         // The tool runs under the step's signal, stopped early too when the step's own stop is aborted.
         const stopTool = new AbortController();
         const stopWithStep = (): void => {
@@ -359,8 +366,8 @@ export class Context {
                 directory: directory,
                 variables: variables,
                 standardInput: tool.standardInput ?? new Uint8Array(0),
-                standardOutput: tool.standardOutput ?? said,
-                standardError: said,
+                standardOutput: output,
+                standardError: errors,
             });
             code = exit.code;
             heldOutput = await awaitOutput(exit, tool.heldOutputBoundMilliseconds ?? DefaultHeldOutputBoundMilliseconds);
@@ -385,11 +392,37 @@ export class Context {
         if(stopTool.signal.aborted) {
             throw new ToolStopped(stopTool.signal.reason, result);
         }
+        const sinkFailure = output.failure ?? errors.failure;
+        if(sinkFailure !== undefined) {
+            throw new ToolStopped(new Error(tool.name + "'s output couldn't be handed on: " + messageOf(sinkFailure.thrown), { cause: sinkFailure.thrown }), result);
+        }
         if(failure !== undefined) {
             throw new ToolStopped(new Error(tool.name + " couldn't be run: " + causeOf(failure)), result);
         }
         return result;
     }
+}
+
+// A sink that keeps the first throw of the one it wraps rather than letting it out, and takes nothing more after it.
+class GuardedSink implements ByteSink {
+    readonly inner: ByteSink;
+    failure: { readonly thrown: unknown } | undefined = undefined;
+
+    constructor(inner: ByteSink) {
+        this.inner = inner;
+    }
+
+    readonly write = (bytes: Uint8Array): void => {
+        if(this.failure !== undefined) {
+            return;
+        }
+        try {
+            this.inner.write(bytes);
+        }
+        catch(thrown) {
+            this.failure = { thrown: thrown };
+        }
+    };
 }
 
 // Thrown by runTool when the tool was stopped, by the verb's deadline or the tool's own stop, or couldn't be run at

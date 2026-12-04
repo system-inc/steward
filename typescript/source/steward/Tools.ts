@@ -371,6 +371,9 @@ export function runToolCommand(signal: AbortSignal, command: ToolCommand): Promi
             env: environment,
             stdio: ['pipe', 'pipe', 'pipe'],
             signal: signal,
+            // A stop is a kill the program can't trap, as Go's exec stops one, so a tool that handles a polite signal
+            // still ends when its step does. It reaches only the child this spawn returned.
+            killSignal: 'SIGKILL',
         });
         let outputs = 2;
         let endOutput: () => void = function () {};
@@ -395,7 +398,9 @@ export function runToolCommand(signal: AbortSignal, command: ToolCommand): Promi
         child.once('spawn', function () {
             started = true;
         });
-        child.once('error', function (error) {
+        // Every error is heard, not only the first: an abort ends the child with one, and a later one with no listener
+        // would crash the steward.
+        child.on('error', function (error) {
             if(!started) {
                 reject(error);
             }
