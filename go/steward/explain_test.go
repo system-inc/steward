@@ -47,13 +47,21 @@ func described(step steward.Step, description string) steward.Step {
 	return step
 }
 
+// firstParentDeclared is the library's FirstParent as a declaration names it in every verb that runs steps.
+var firstParentDeclared = record.DeclaredStep{
+	Name:        steward.FirstParentStepName,
+	Phase:       record.PhasePreflight,
+	Description: new("the library's own step, run on Land with STEWARD_BASE set and on no other run: the candidate's first parent is that base"),
+}
+
 // TestHelpSaysTheSteps lists a verb's steps in the order they run under --help, each with its description, as
-// explain says them.
+// explain says them, the library's FirstParent among them.
 func TestHelpSaysTheSteps(t *testing.T) {
 	t.Parallel()
 	result := runVerb(t, explainedProject(), setup{arguments: []string{"verify", "--help"}})
 	expectExit(t, result, 0)
-	for _, words := range []string{"Steps, in order:\n  Build      Compile  builds every package\n  Test       Tests\n  Test       Reader\n"} {
+	for _, words := range []string{"Steps, in order:\n  Preflight  FirstParent  the library's own step, run on Land with STEWARD_BASE set and on no other run: the candidate's first parent is that base\n" +
+		"  Build      Compile      builds every package\n  Test       Tests\n  Test       Reader\n"} {
 		if !strings.Contains(result.stdout, words) {
 			t.Errorf("verify --help doesn't say %q:\n%s", words, result.stdout)
 		}
@@ -71,21 +79,22 @@ func TestExplainDeclaration(t *testing.T) {
 	declaration := read.Objects[1].Object.(record.Declaration)
 	wantVerbs := []record.DeclaredVerb{
 		{Verb: record.VerbVerify, Steps: []record.DeclaredStep{
+			firstParentDeclared,
 			{Name: "Compile", Phase: record.PhaseBuild, Description: new("builds every package")},
 			{Name: "Tests", Phase: record.PhaseTest},
 			{Name: "Reader", Phase: record.PhaseTest},
 		}},
-		{Verb: record.VerbMeasure, Steps: []record.DeclaredStep{{Name: "Speed", Phase: record.PhaseMeasure}}},
+		{Verb: record.VerbMeasure, Steps: []record.DeclaredStep{firstParentDeclared, {Name: "Speed", Phase: record.PhaseMeasure}}},
 	}
 	if !reflect.DeepEqual(declaration.Verbs, wantVerbs) {
 		t.Errorf("declared verbs %+v", declaration.Verbs)
 	}
-	wantInputs := []string{"STEWARD_EVENT", "STEWARD_CANDIDATE", "STEWARD_HISTORY", "STEWARD_TASK", "STEWARD_BASELINE", "STEWARD_CACHE", "EXAMPLE_ROOT"}
+	wantInputs := []string{"STEWARD_EVENT", "STEWARD_CANDIDATE", "STEWARD_BASE", "STEWARD_HISTORY", "STEWARD_TASK", "STEWARD_BASELINE", "STEWARD_CACHE", "STEWARD_REPLAY", "EXAMPLE_ROOT"}
 	if !reflect.DeepEqual(declaration.Inputs, wantInputs) || declaration.Toolchains["go"] != "1.27.4" ||
 		len(declaration.Metrics) != 1 || len(declaration.Events) != 1 {
 		t.Errorf("declared %+v", declaration)
 	}
-	for _, words := range []string{"example holds verify, measure, explain.", "verify runs, in order:", "Build      Compile  builds every package\n", "Test       Tests\n", "go 1.27.4", "EXAMPLE_ROOT", "build, in s, lower is better", "BlockBuilt: block String"} {
+	for _, words := range []string{"example holds verify, measure, explain.", "verify runs, in order:", "Preflight  FirstParent  the library's own step", "Build      Compile      builds every package\n", "Test       Tests\n", "go 1.27.4", "EXAMPLE_ROOT", "build, in s, lower is better", "BlockBuilt: block String"} {
 		if !strings.Contains(result.stdout, words) {
 			t.Errorf("explain doesn't say %q:\n%s", words, result.stdout)
 		}

@@ -71,7 +71,8 @@ type Plan struct {
 	// Timeout is go test's -timeout for each package's test binary; zero leaves go's own default.
 	Timeout time.Duration
 	// CountOnce gives every go test -count=1, so no result is replayed from Go's test cache: the run for a cache that
-	// can't be trusted. Unset, a package whose inputs didn't change replays.
+	// can't be trusted. Unset, a package whose inputs didn't change replays, unless the run's STEWARD_REPLAY is None,
+	// which RunTests holds to -count=1 too.
 	CountOnce bool
 	// Flags are any other flags every go test gets, after the plan's own and before the packages, such as -work.
 	Flags []string

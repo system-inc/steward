@@ -31,10 +31,14 @@ A runner hands a steward what it knows through these variables, and through noth
 |---|---|
 | `STEWARD_EVENT` | why it runs: `Land` (judge a candidate before it lands), `Fill` (judge the base itself, to warm what's kept), `Push` (after a change landed), `Ask` (asked by hand). Absent means `Ask`. |
 | `STEWARD_CANDIDATE` | the full commit to judge, when it isn't the checkout's own `HEAD`: a merge the runner made, laid beside the checkout. |
+| `STEWARD_BASE` | the full commit the candidate is judged against: the base's tip the runner laid the candidate onto. The runner sets it from the merge it laid, never from anything in the candidate's tree. Absent means there is no base, and a step that needs one refuses, naming it, rather than guess one such as `HEAD^`. On `Land` it is the commit the candidate's first parent must be (verify). |
 | `STEWARD_HISTORY` | a directory holding a git repository with the candidate's history, read only. |
 | `STEWARD_TASK` | the task the change finishes, for a landing's message. |
 | `STEWARD_BASELINE` | base64 of the JSON the last `Baseline` object held (Record.md), from the run that last landed on the base. Empty means there's none, and a steward says so rather than comparing with nothing. |
 | `STEWARD_CACHE` | a directory the steward may keep across runs on this machine. Absent means nothing is kept, and the run is as correct, only slower. |
+| `STEWARD_REPLAY` | whether a step may replay what was kept: `Kept`, and a step may replay what a landed or base run kept, or `None`, and nothing kept is read: no verdict is replayed, `STEWARD_CACHE` is not read, and every unit runs. Absent means `Kept`. Under `None` a run still writes as its event's rule below says: a `Push` refreshes the kept cache from a cold run, an `Ask` keeps nothing, and a `Land` writes only its layer. |
+
+A steward reads every input once, as it starts, before any step runs, and nothing a step does later moves what it read.
 
 **A candidate's writes are kept only if it lands.** On `Land` and `Ask` the steward is built from the code it judges, so it is untrusted there, and what it writes must not reach a later run unless that code becomes the base's own. So:
 
@@ -44,7 +48,7 @@ A runner hands a steward what it knows through these variables, and through noth
 
 A steward expects nothing it writes to be there next time, and is as correct on an empty cache as on a warm one. The same rule holds for any store a later run reads a verdict from: a verdict replayed is one a landed or base run kept, never one a candidate wrote.
 
-A variable that is set but can't be read as its grammar says (an event outside the set, a commit that isn't 40 hex, a baseline that isn't base64 JSON, a directory that isn't one) is refused (exit 2), naming it. It is never read as unset. A project's own facts (a toolchain's root, a laid dependency set) come in variables the project names itself, declared the same way.
+A variable that is set but can't be read as its grammar says (an event outside the set, a commit that isn't 40 hex, a baseline that isn't base64 JSON, a directory that isn't one, a replay other than `Kept` or `None`) is refused (exit 2), naming it. It is never read as unset. A project's own facts (a toolchain's root, a laid dependency set) come in variables the project names itself, declared the same way.
 
 ### Exit codes
 
@@ -71,7 +75,7 @@ A run that is refused, held for later or out of time still writes its record, so
 
 - A step that didn't run is `Skipped`, never `Passed`. A skipped step is recorded with its `StepEnded`, so the record shows what wasn't judged.
 - A fact the steward couldn't read is absent, never a default. A measurement not taken is `Unchanged` or `NotQuiet`, said, never last time's number.
-- A step whose verdict is replayed from a kept one names it `Replayed`, and replays only when every input the verdict depends on is the same.
+- A step whose verdict is replayed from a kept one names it `Replayed`, and replays only when every input the verdict depends on is the same. With `STEWARD_REPLAY` set to `None` nothing kept may be read, so a step that names its verdict `Replayed` there fails, and so does a unit it names `Replayed`.
 - A step that records a `Failure` ends `Failed`, whatever it returns, since a `Failure` says why a step failed and a record never says that of a step it shows as passed.
 - A record that doesn't read whole is no record, and the reader says why.
 
@@ -96,6 +100,8 @@ Is this change good? Judges the checkout, or `STEWARD_CANDIDATE` when it's set, 
 On a `Land` event whose every step passed, it may print one `Landing` object: the tree to land in place of the candidate and its message, when the project changes what lands. A step asks for it, and it is printed after the last step, only once every step passed. Asked for on any other event, the landing is an error to the step that asked, and a step that returns that error fails. It commits and pushes nothing itself.
 
 On a `Fill` event it judges the base as it would a candidate, keeps what it warms in `STEWARD_CACHE`, measures nothing and prints no `Landing`.
+
+On a `Land` event with `STEWARD_BASE` set, the first parent check is a must. The steward runs a step of its own, `FirstParent` in `Preflight`, ahead of the project's own `Preflight` steps and after any `Prepare` step, as phase order says. It reads the candidate (`STEWARD_CANDIDATE`, or the checkout's `HEAD` when that is unset) from git's own files, in `STEWARD_HISTORY`'s repository or the checkout's own when that is unset, and passes when the candidate's first parent is `STEWARD_BASE`. When it isn't, the step fails with a `Failure` naming both commits (exit 1), so a tree laid on anything but the base is never judged as though it were the merge. A candidate it can't read is a refusal (2) that says why, never a pass. On any other event, or with no base, the step doesn't exist. Every verb that runs steps holds it the same way, since any of them may run on `Land`, so the declaration names `FirstParent` first in `Preflight` of each, with a description in the steward's own words, and a project may not give a step of its own that name.
 
 ### measure
 

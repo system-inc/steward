@@ -11,8 +11,8 @@ import (
 const verbsDirectory = "verbs"
 
 // anyText in an expected answer matches any text that isn't empty. A case uses it only for wording the contract
-// leaves to the implementation: an End's reason, a generated file's Finding message, or a Failure the
-// implementation writes in its own words.
+// leaves to the implementation: an End's reason, a generated file's Finding message, a Failure the
+// implementation writes in its own words, or the description of the steward's own FirstParent step.
 const anyText = "<any>"
 
 // verbCase is one fixture of the verbs: a scripted project, the command line and environment a steward runs it
@@ -208,6 +208,22 @@ func generated(path string, content string) action {
 // removingGenerated removes a generated file no generator makes any more, when it is there.
 func removingGenerated(path string) action {
 	return action{"RemoveGenerated": map[string]any{"path": path}}
+}
+
+// settingVariable sets name to value among the variables the steward sees, as a step that sets a process variable
+// would, so a later step shows whether its inputs moved.
+func settingVariable(name string, value string) action {
+	return action{"SetVariable": map[string]any{"name": name, "value": value}}
+}
+
+// expectingReplay answers an error unless the step was handed value, Kept or None, as its replay.
+func expectingReplay(value string) action {
+	return action{"ExpectReplay": map[string]any{"value": value}}
+}
+
+// expectingBase answers an error unless the step was handed value as its base; null says it was handed none.
+func expectingBase(value string) action {
+	return action{"ExpectBase": map[string]any{"value": json.RawMessage(value)}}
 }
 
 // expectingBaseline answers an error unless the step was handed value as its baseline, compared as JSON values;

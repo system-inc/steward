@@ -181,10 +181,12 @@ func (locked *lockedBuffer) String() string {
 }
 
 // planOptions are what runPlanWith runs a plan with beyond runPlan: explain answers the report its units are written
-// with, nil writing them with none, and output takes its standard output, so a fake can read it as the run goes.
+// with, nil writing them with none, output takes its standard output, so a fake can read it as the run goes, and
+// variables are what the runner hands the steward, none when nil.
 type planOptions struct {
-	explain func(ran TestsRan) *RerunReport
-	output  *lockedBuffer
+	explain   func(ran TestsRan) *RerunReport
+	output    *lockedBuffer
+	variables map[string]string
 }
 
 // runPlan runs plan as the one Test step of a verify, its go tests through fake, writes its units with no report, and
@@ -221,10 +223,14 @@ func runPlanWith(t *testing.T, plan Plan, fake *fakeTestGo, options planOptions)
 	var ticks atomic.Int64
 	start := time.Date(2026, time.December, 3, 12, 0, 0, 0, time.UTC)
 	var standardError bytes.Buffer
+	variables := options.variables
+	if variables == nil {
+		variables = map[string]string{}
+	}
 	result.exit = steward.Run(project, []string{"verify"}, steward.Environment{
 		StandardOutput:   standardOutput,
 		StandardError:    &standardError,
-		Variables:        map[string]string{},
+		Variables:        variables,
 		WorkingDirectory: t.TempDir(),
 		Now:              func() time.Time { return start.Add(time.Duration(ticks.Add(1)) * time.Millisecond) },
 		Tools:            fake.runner(),
@@ -417,6 +423,33 @@ func TestInSeriesARedStopsTheJobsAfterItBeforeTheyStart(t *testing.T) {
 	})
 	if result.exit != 1 || len(result.failures()) != 2 {
 		t.Errorf("the run exited %d with %d Failures, want 1 and beta's 2", result.exit, len(result.failures()))
+	}
+}
+
+// TestReplayNoneRunsUncached runs every go test -count=1 when the runner's STEWARD_REPLAY is None, since Go's test
+// cache is a kept verdict and that run reads nothing kept, and leaves the plan's own count when it is Kept.
+func TestReplayNoneRunsUncached(t *testing.T) {
+	t.Parallel()
+	for _, given := range []struct {
+		replay    string
+		wantCount bool
+	}{{"None", true}, {"Kept", false}} {
+		t.Run(given.replay, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeTestGo{answer: func(arguments []string) fakeAnswer {
+				return fakeAnswer{stream: streamOf(t, "plain.jsonl", alphaPackage)}
+			}}
+			result := runPlanWith(t, Plan{Packages: []string{alphaPackage}}, fake,
+				planOptions{variables: map[string]string{"STEWARD_REPLAY": given.replay}})
+			if result.exit != 0 || len(fake.commands) != 1 {
+				t.Fatalf("the run exited %d after %d go tests, want 0 after 1:\n%s", result.exit, len(fake.commands),
+					result.stderr)
+			}
+			if counted := slices.Contains(fake.commands[0].Arguments, "-count=1"); counted != given.wantCount {
+				t.Errorf("with STEWARD_REPLAY %s the go test ran with -count=1 %t, want %t: %q", given.replay, counted,
+					given.wantCount, fake.commands[0].Arguments)
+			}
+		})
 	}
 }
 

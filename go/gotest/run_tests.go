@@ -129,10 +129,16 @@ func (red stoppedAtRed) Error() string {
 // too, since the plan names a test that isn't there, and a pin of another platform is set aside and said on the
 // step's standard output.
 //
+// A run whose STEWARD_REPLAY is None reads nothing kept, and Go's test cache is a kept verdict, so every go test of
+// it runs as Plan.CountOnce runs it, -count=1, whatever the plan says.
+//
 // The step's own Context bounds everything: at its deadline every go test is stopped, and RunTests answers the
 // deadline's error. A red answers an error saying it, beside its Failures. A plan that doesn't read answers an error
 // and runs nothing.
 func RunTests(stepContext *steward.Context, plan Plan) (TestsRan, error) {
+	if stepContext.Inputs.Replay == steward.ReplayNone {
+		plan.CountOnce = true
+	}
 	passes, planError := testPasses(plan)
 	if planError != nil {
 		return TestsRan{Runs: []TestRun{}, Units: []TestUnit{}, written: &atomic.Bool{}}, planError
