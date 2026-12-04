@@ -60,39 +60,155 @@ const (
 // errorObjectMissing says no loose object and no pack holds the object asked for.
 var errorObjectMissing = fmt.Errorf("no loose object and no pack holds it: %w", fs.ErrNotExist)
 
+// The modes a tree records an entry under that a reader tells apart: a submodule's pin, which names a commit of
+// another repository, and a tree, which git writes with no leading zero.
+const (
+	gitlinkMode = "160000"
+	treeMode    = "40000"
+)
+
+// isTreeMode says whether a mode is a tree's, as git writes it now or with the leading zero some old trees hold.
+func isTreeMode(mode string) bool {
+	return mode == treeMode || mode == "0"+treeMode
+}
+
 // readFirstParent reads the commit named from the objects of the git directory, with no git on the machine, and
 // answers its first parent, nil for a commit with none. It answers an error for anything it can't read whole,
 // never a guess: an object that isn't there, isn't a commit, or whose content isn't what its name says.
 func readFirstParent(gitDirectory string, commit string) (*string, error) {
-	kind, content, failure := newObjectStore(gitDirectory).read(commit)
+	read, failure := newObjectStore(gitDirectory).readCommit(commit)
 	if failure != nil {
 		return nil, failure
 	}
-	if kind != objectCommit {
-		return nil, fmt.Errorf("%s is a %s, and a commit was asked for", commit, objectKindWords[kind])
+	if len(read.parents) == 0 {
+		return nil, nil
 	}
-	return firstParentOf(commit, content)
+	return new(read.parents[0]), nil
 }
 
-// firstParentOf reads a commit's first parent from its content: the parents follow its tree, before any other
-// header, and the first of them is the first parent.
-func firstParentOf(commit string, content []byte) (*string, error) {
-	header, _, _ := bytes.Cut(content, []byte("\n\n"))
+// commitObject is what a commit's content says: its tree, its parents in order, and its message.
+type commitObject struct {
+	tree    string
+	parents []string
+	// message is everything after the blank line that ends the headers, as git keeps it.
+	message string
+}
+
+// readCommit reads the commit named and what its content says, an error for an object that isn't a commit.
+func (store objectStore) readCommit(name string) (commitObject, error) {
+	kind, content, failure := store.read(name)
+	if failure != nil {
+		return commitObject{}, failure
+	}
+	if kind != objectCommit {
+		return commitObject{}, fmt.Errorf("%s is a %s, and a commit was asked for", name, objectKindWords[kind])
+	}
+	return parseCommit(name, content)
+}
+
+// parseCommit reads a commit's content: its tree on the first line, then its parents, one a line, before any other
+// header, as git reads them, then the message after the first blank line. A header of a signature continues on
+// lines that start with a space, so no header holds a blank line and the first one ends them.
+func parseCommit(name string, content []byte) (commitObject, error) {
+	header, message, _ := bytes.Cut(content, []byte("\n\n"))
 	lines := strings.Split(string(header), "\n")
-	if tree, isTree := strings.CutPrefix(lines[0], "tree "); !isTree || !isLowercaseHex(tree, 40) {
-		return nil, fmt.Errorf("the commit %s doesn't start with its tree", commit)
+	tree, isTree := strings.CutPrefix(lines[0], "tree ")
+	if !isTree || !isLowercaseHex(tree, 40) {
+		return commitObject{}, fmt.Errorf("the commit %s doesn't start with its tree", name)
 	}
-	if len(lines) < 2 {
-		return nil, nil
+	read := commitObject{tree: tree, parents: []string{}, message: string(message)}
+	for _, line := range lines[1:] {
+		parent, isParent := strings.CutPrefix(line, "parent ")
+		if !isParent {
+			break
+		}
+		if !isLowercaseHex(parent, 40) {
+			return commitObject{}, fmt.Errorf("the commit %s names a parent that isn't 40 lowercase hex digits", name)
+		}
+		read.parents = append(read.parents, parent)
 	}
-	parent, isParent := strings.CutPrefix(lines[1], "parent ")
-	if !isParent {
-		return nil, nil
+	return read, nil
+}
+
+// treeEntry is one entry of a tree: its mode as git writes it, its name, and the object it names.
+type treeEntry struct {
+	mode   string
+	name   string
+	object string
+}
+
+// readTree reads the tree named and its entries, an error for an object that isn't a tree.
+func (store objectStore) readTree(name string) ([]treeEntry, error) {
+	kind, content, failure := store.read(name)
+	if failure != nil {
+		return nil, failure
 	}
-	if !isLowercaseHex(parent, 40) {
-		return nil, fmt.Errorf("the commit %s names a parent that isn't 40 lowercase hex digits", commit)
+	if kind != objectTree {
+		return nil, fmt.Errorf("%s is a %s, and a tree was asked for", name, objectKindWords[kind])
 	}
-	return new(parent), nil
+	return parseTree(name, content)
+}
+
+// parseTree reads a tree's content: each entry its mode in octal digits, a space, its name, a zero byte, then the
+// 20 bytes of the object it names. A tree that names one entry twice is refused rather than read as either, since
+// which of the two git would answer is no reader's to guess.
+func parseTree(name string, content []byte) ([]treeEntry, error) {
+	entries := []treeEntry{}
+	seen := map[string]bool{}
+	for rest := content; len(rest) > 0; {
+		mode, afterMode, spaced := bytes.Cut(rest, []byte(" "))
+		entryName, afterName, ended := bytes.Cut(afterMode, []byte{0})
+		if !spaced || !ended || len(afterName) < 20 || !isOctal(mode) || len(entryName) == 0 || bytes.ContainsRune(entryName, '/') {
+			return nil, fmt.Errorf("the tree %s holds an entry that isn't a mode, a name and an object", name)
+		}
+		if seen[string(entryName)] {
+			return nil, fmt.Errorf("the tree %s names %q twice", name, entryName)
+		}
+		seen[string(entryName)] = true
+		entries = append(entries, treeEntry{mode: string(mode), name: string(entryName), object: hex.EncodeToString(afterName[:20])})
+		rest = afterName[20:]
+	}
+	return entries, nil
+}
+
+func isOctal(text []byte) bool {
+	if len(text) == 0 {
+		return false
+	}
+	for _, character := range text {
+		if character < '0' || character > '7' {
+			return false
+		}
+	}
+	return true
+}
+
+// entryAt reads the entry a tree records at a slash-separated path, reading only the trees along it, and answers
+// found false when the tree records nothing there.
+func (store objectStore) entryAt(tree string, path string) (entry treeEntry, found bool, failure error) {
+	names := strings.Split(path, "/")
+	current := treeEntry{mode: treeMode, object: tree}
+	for _, name := range names {
+		if !isTreeMode(current.mode) {
+			return treeEntry{}, false, nil
+		}
+		entries, failure := store.readTree(current.object)
+		if failure != nil {
+			return treeEntry{}, false, failure
+		}
+		next := -1
+		for index := range entries {
+			if entries[index].name == name {
+				next = index
+				break
+			}
+		}
+		if next < 0 {
+			return treeEntry{}, false, nil
+		}
+		current = entries[next]
+	}
+	return current, true, nil
 }
 
 // objectStore reads objects from a git directory's store, loose or packed.
