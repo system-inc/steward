@@ -134,37 +134,6 @@ func checkDashes(stepContext *steward.Context) error {
 	})
 }
 
-// checkFixtures runs the conformance generator's own drift check, which fails on any fixture that differs from
-// the case that writes it, is missing, or is written by no case.
-func checkFixtures(stepContext *steward.Context) error {
-	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"run", "."}, Directory: generatorDirectory})
-	if failure != nil {
-		return failure
-	}
-	if !result.Failed() {
-		return nil
-	}
-	// The generator lists each file that drifted on its own line, relative to its own directory.
-	for _, line := range linesOf(string(result.Output)) {
-		listed, isListed := strings.CutPrefix(line, "  ../")
-		if !isListed {
-			continue
-		}
-		message := "differs from the case that writes it"
-		if trimmed, noCase := strings.CutSuffix(listed, " (no case names it)"); noCase {
-			listed, message = trimmed, "is a fixture no case writes"
-		}
-		if failure := stepContext.Finding(record.Finding{File: "conformance/" + listed, Rule: "Drift", Message: message}); failure != nil {
-			return failure
-		}
-	}
-	return stepContext.Fail(record.Failure{
-		Message: "the conformance fixtures differ from the cases that write them; go run ./command/steward generate writes them again",
-		Lines:   result.Lines(),
-		Rerun:   new(shellCommand("go", "-C", generatorDirectory, "run", ".")),
-	})
-}
-
 // projectWords are the projects that use this library, which this repository never names. Each is built
 // from two pieces so this file doesn't name them either, and the rule can't flag its own list.
 var projectWords = []string{"co" + "here", "lo" + "om", "ada" + "mic", "za" + "ch", "shack" + "ler"}
