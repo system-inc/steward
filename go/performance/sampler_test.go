@@ -139,14 +139,19 @@ func TestTheDefaultsAreTheThresholdsASchemaFourProjectJudgedBy(t *testing.T) {
 	}
 }
 
-// tickingMachine is a Linux machine of 8 CPUs whose /proc/stat moves on 800 ticks between reads, busy of them busy, so
-// busy over 100 of its cores are busy. reads counts its reads.
+// tickingMachine is a Linux machine of 8 CPUs whose /proc/stat moves on 800 ticks at each read, busy of them busy,
+// so a sample, the ticks between two reads, says busy over 100 of its cores are busy: busyBefore for its first
+// readsBefore reads and busyAfter from then on. Its busy share changes at a read rather than at a store from another
+// goroutine, so every sample falls wholly on one side and an average of samples is exact however the reads are
+// scheduled. reads counts its reads.
 type tickingMachine struct {
-	busy  atomic.Int64
-	reads atomic.Int64
-	mutex sync.Mutex
-	user  uint64
-	idle  uint64
+	busyBefore  uint64
+	busyAfter   uint64
+	readsBefore int64
+	reads       atomic.Int64
+	mutex       sync.Mutex
+	user        uint64
+	idle        uint64
 }
 
 func (machine *tickingMachine) files() MachineFiles {
@@ -156,13 +161,20 @@ func (machine *tickingMachine) files() MachineFiles {
 		}
 		machine.mutex.Lock()
 		defer machine.mutex.Unlock()
-		machine.reads.Add(1)
-		busy := uint64(machine.busy.Load())
+		busy := machine.busyBefore
+		if machine.reads.Add(1) > machine.readsBefore {
+			busy = machine.busyAfter
+		}
 		machine.user += busy
 		machine.idle += 800 - busy
 		return []byte(procStat(8, machine.user, 0, 0, machine.idle, 0, 0, 0, 0, 0)), nil
 	}}
 }
+
+// readsBeforeTheMeasurement are the reads of /proc/stat a measurement makes before it watches the machine: one when
+// the default sampler is made, to see it can read the machine, and two for settle's one sample of a machine that is
+// already quiet. Every read after them is the watcher's, while the measurement runs.
+const readsBeforeTheMeasurement = 3
 
 // TestAMeasurementThatHandsNoSamplerReadsTheMachine holds the default in use: a measurement that hands no sampler on a
 // machine it can read settles and is judged by what the machine's own files say, quiet when one of its eight cores is
@@ -171,23 +183,22 @@ func TestAMeasurementThatHandsNoSamplerReadsTheMachine(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name      string
-		busyAfter int64
+		busyAfter uint64
 		exit      int
 		reason    string
 	}{
 		{"quiet", 100, 0, ""},
 		{"busy while it measured", 600, 75, "other processes kept 6.00 of its 8 cores busy on average while the measurement ran"},
 	} {
-		machine := &tickingMachine{}
-		machine.busy.Store(100)
+		machine := &tickingMachine{busyBefore: 100, busyAfter: test.busyAfter, readsBefore: readsBeforeTheMeasurement}
 		clock := newFakeClock()
 		var calls atomic.Int64
 		measurement := Measurement{Commit: commitNow, Machine: bench, Files: machine.files(), Clock: clock.clock(),
 			Take: func(taking context.Context) (Taken, error) {
 				calls.Add(1)
-				machine.busy.Store(test.busyAfter)
-				// Two whole reads while it runs, each two of the file, once the busy share has changed.
-				for from := machine.reads.Load(); machine.reads.Load() < from+5 && taking.Err() == nil; {
+				// At least two whole samples while it runs, each two reads of the file. Every one of them is the watcher's,
+				// so each says busyAfter however many there are.
+				for machine.reads.Load() < readsBeforeTheMeasurement+4 && taking.Err() == nil {
 					runtime.Gosched()
 				}
 				return Taken{Groups: []GroupTaken{buildTaken([]float64{1, 1, 1}, []float64{1, 1, 1}), sizeTaken(1)}}, nil
