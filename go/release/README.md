@@ -33,22 +33,24 @@ project.Inputs = append(project.Inputs, declaration.Inputs()...)
 
 | Step | Phase | What it holds |
 |---|---|---|
-| Version | Preflight | `--version` is of the series; numbered by pull request, it is the highest merged on HEAD's first-parent history; it is higher than every release tagged, with no tag of its own; and the working tree holds nothing HEAD doesn't, ignored files aside, since go builds the working tree while the release stamps and tags HEAD |
-| Changed | Preflight | something shipped changed since the last release in HEAD's history, read from git alone; nothing changed refuses the run, so nothing is published. It compares the go.mod, go.sum and vendor tree of every module the build resolves through: the root, each go.work `use`, and each local `replace` target, whose packages it follows like the project's own. A replace that points outside the checkout counts as changed, since nothing shows it the same |
+| Version | Preflight | `--version` is of the series; numbered by pull request, it is the highest merged on HEAD's first-parent history; it is higher than every other release tagged; its own tag refuses it on any other commit, and on HEAD's commit the run finishes that release rather than refusing it; and the working tree holds nothing HEAD doesn't, ignored files aside, since go builds the working tree while the release stamps and tags HEAD |
+| Changed | Preflight | something shipped changed since the last release in HEAD's history, read from git alone; nothing changed refuses the run, so nothing is published. A run finishing a release already tagged on HEAD passes on the change the run that tagged it found. It compares the go.mod, go.sum and vendor tree of every module the build resolves through: the root, each go.work `use`, and each local `replace` target, whose packages it follows like the project's own. A replace that points outside the checkout counts as changed, since nothing shows it the same |
 | Binaries | Build | each target built by one recipe: the pinned toolchain with `GOTOOLCHAIN=local` and `GOENV=off`, `-trimpath -buildvcs=false`, `CGO_ENABLED` as declared, the version and commit stamped by `-X` and read back from the binary the machine can run, and go's variables that change its output and that the declaration doesn't set (`GOFLAGS`, `GOEXPERIMENT`, `GOWORK`, `GOFIPS140` and every instruction level) cleared |
 | Signing | Build | with `--expect-sums`, the binaries as built held to it before signing, since a signature carries the time it was made; the binaries' sums as built written to `UNSIGNED-SHA256SUMS`, beside the binaries' directory and out of what ships, for a second signing builder to pass to `--expect-sums`; then the Mac binaries signed with the hardened runtime and notarized, with the identity the runner hands in |
 | Sums | Build | SHA256SUMS of the binaries as they ship, signed when the release signs, in `shasum -a 256` form, an `Artifact` for each binary and the list; with `--expect-sums <file>` and no signing, equal to another builder's byte for byte |
 | Packages | Package | a package per platform with npm's `os` and `cpu`, a dispatcher whose launcher checks the binary's sum before running it, its SHA256SUMS taken from the build's, each staged binary checked against the build's sums, and each packed |
-| Npm | Publish | every package published with provenance, the platforms first and the dispatcher last, refused when the version is taken on GitHub. A package npm already serves with this run's bytes is left as it is, so a run that stopped partway finishes when run again; one served with other bytes fails the step |
-| Page | Publish | the tag and the GitHub release with SHA256SUMS, made once: run again, it finds the page it made |
+| Npm | Publish | every package published with provenance, the platforms first and the dispatcher last, refused when GitHub tags a higher release, or tags this version on another commit (an annotated tag peeled to its commit). A package npm already serves with this run's bytes is left as it is, so a run that stopped partway finishes when run again; one served with other bytes fails the step |
+| Page | Publish | the tag and the GitHub release with SHA256SUMS, made once: run again, it finds the page it made, or makes the page on the tag a stopped run left on this commit |
 
 `--dry-run` does every step but the two that publish.
 
 A release stopped after publishing part of it is finished by running it again with the same `--version`: the packages npm already serves with the same bytes are skipped, the missing ones published, and the page made. A signed build is signed anew on each run, so its bytes differ every time; a signed release that stopped partway can't be finished this way, and is finished by releasing a new version.
 
+A release that stopped after its tag was made, before its page, is finished the same way, on the same commit: the tag is checked to name that commit, here and on GitHub, npm's packages are checked and only the missing ones published, and the page is made on the tag. `release-plan` still answers `release=false` for a version already tagged, so it is the failed release job that is run again, not the plan.
+
 Run one release at a time, with none cancelled partway: `npm publish` moves npm's `latest`, so two releases overlapping can leave `latest` on the lower version. That is the runner's to hold, with a concurrency group for the release job.
 
-The launcher's checks are tested by running it with node, and those tests skip where node isn't installed.
+The launcher is `launcher.cjs`, embedded in the package. Its checks are tested by running it under the pinned node in the TypeScript package's tests, `typescript/tests/release/Launcher.test.ts`; the Go tests hold its text and its staging.
 
 ## Before release: the plan
 

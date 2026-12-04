@@ -181,7 +181,7 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 		return Packages{}, failure
 	}
 	if len(unlisted) > 0 {
-		return Packages{}, failStep(stepContext, record.Failure{
+		return Packages{}, stepContext.Fail(record.Failure{
 			Message: "the build's " + SumsFileName + " and its binaries don't name the same files, so the dispatcher's can't be made from it",
 			Lines:   record.FailureLines(unlisted),
 		})
@@ -227,7 +227,7 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 		return Packages{}, failure
 	}
 	if len(differing) > 0 {
-		return Packages{}, failStep(stepContext, record.Failure{
+		return Packages{}, stepContext.Fail(record.Failure{
 			Message: "a platform package doesn't match the build's " + SumsFileName + ", so npm would ship other bytes than the build made and its page lists",
 			Lines:   record.FailureLines(differing),
 		})
@@ -348,7 +348,7 @@ func packTarball(stepContext *steward.Context, npm Npm, staged StagedPackage) (s
 	}
 	var packed []packedEntry
 	if result.Failed() || json.Unmarshal(answer.Bytes(), &packed) != nil || len(packed) != 1 || !isRelative(packed[0].Filename) || strings.Contains(packed[0].Filename, "/") {
-		return "", failStep(stepContext, record.Failure{Where: new(staged.Name), Message: "npm pack couldn't pack " + staged.Name, Lines: result.Lines()})
+		return "", stepContext.Fail(record.Failure{Where: new(staged.Name), Message: "npm pack couldn't pack " + staged.Name, Lines: result.Lines()})
 	}
 	tarball := npm.Output + "/" + packed[0].Filename
 	if failure := recordFile(stepContext, tarball, nil); failure != nil {

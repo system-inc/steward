@@ -81,14 +81,16 @@ func toolDeclaration() Declaration {
 type releaseWorld struct {
 	repository *fakeRepository
 	root       string
-	// remoteTags are the tags GitHub lists.
-	remoteTags []string
+	// remoteTags are the tags GitHub holds, each with the commit it names and, for an annotated tag, its own object.
+	remoteTags []fakeTag
 	// served are the packages npm serves at the version, each its integrity, which npm publish adds to and refuses a
-	// package already in, as npm does. publishFails names a package whose publish fails, and createFails makes gh fail
-	// to make the page, each as a run stopped partway would.
-	served       map[string]string
-	publishFails string
-	createFails  bool
+	// package already in, as npm does. publishFails names a package whose publish fails, createFails makes gh fail to
+	// make the page, and tagsThenFails makes it tag the commit on GitHub and then fail to make the page, each as a run
+	// stopped partway would.
+	served        map[string]string
+	publishFails  string
+	createFails   bool
+	tagsThenFails bool
 	// pageSums, when set, is a page already made, with these sums.
 	pageSums string
 	// viewFails makes npm view fail for a reason other than a missing package, and tagsFail makes gh fail to list the tags.
@@ -109,7 +111,7 @@ func newReleaseWorld(t *testing.T, head fakeTree) *releaseWorld {
 			t.Fatal(failure)
 		}
 	}
-	return &releaseWorld{repository: toolRepository(head), root: root, remoteTags: []string{"refs/tags/v0.2.40"}, toolchain: "go1.27.4"}
+	return &releaseWorld{repository: toolRepository(head), root: root, remoteTags: []fakeTag{{name: "v0.2.40", commit: releasedCommit}}, toolchain: "go1.27.4"}
 }
 
 // argumentAfter is the argument after flag in arguments, empty when there is none.
@@ -189,11 +191,13 @@ func (world *releaseWorld) tools(t *testing.T) *fakeTools {
 			}
 			world.served[named.Name] = sha512Integrity(tarball)
 			return fakeAnswer{}
+		case program == "gh" && arguments[0] == "api" && strings.HasPrefix(arguments[1], "repos/example/tool/git/tags/"):
+			return githubTagObject(world.remoteTags, strings.TrimPrefix(arguments[1], "repos/example/tool/git/tags/"))
 		case program == "gh" && arguments[0] == "api":
 			if world.tagsFail {
 				return fakeAnswer{exit: 1, said: "HTTP 502"}
 			}
-			return fakeAnswer{output: strings.Join(world.remoteTags, "\n") + "\n"}
+			return fakeAnswer{output: githubRefs(world.remoteTags)}
 		case program == "gh" && said == "release view v0.2.41 --repo example/tool --json tagName":
 			if world.pageSums == "" {
 				return fakeAnswer{exit: 1, said: "release not found"}
@@ -205,7 +209,18 @@ func (world *releaseWorld) tools(t *testing.T) *fakeTools {
 			}
 			return fakeAnswer{}
 		case program == "gh" && arguments[0] == "release" && arguments[1] == "create":
-			if world.createFails {
+			tagged := slices.ContainsFunc(world.remoteTags, func(tag fakeTag) bool { return tag.name == arguments[2] })
+			switch {
+			case slices.Contains(arguments, "--verify-tag") && !tagged:
+				return fakeAnswer{exit: 1, said: "tag " + arguments[2] + " doesn't exist in the repo"}
+			case !slices.Contains(arguments, "--verify-tag") && tagged:
+				// GitHub makes a release on a tag that exists, whatever --target names, so a release never sees that
+				// tag's commit unless it asks first.
+				t.Errorf("gh release create %s ran with --target while the tag exists, so the tag's commit was never asked", arguments[2])
+			case world.tagsThenFails:
+				world.remoteTags = append(world.remoteTags, fakeTag{name: arguments[2], commit: argumentAfter(arguments, "--target")})
+				return fakeAnswer{exit: 1, said: "HTTP 502"}
+			case world.createFails:
 				return fakeAnswer{exit: 1, said: "HTTP 502"}
 			}
 			return fakeAnswer{}
@@ -213,6 +228,31 @@ func (world *releaseWorld) tools(t *testing.T) *fakeTools {
 		t.Errorf("the release ran something the world doesn't answer: %s %s", program, said)
 		return fakeAnswer{exit: 127}
 	}}
+}
+
+// githubRefs are tags as RefuseTaken's gh api lists them: each ref, its object's type and its object, which for an
+// annotated tag is the tag's own object rather than the commit.
+func githubRefs(tags []fakeTag) string {
+	var listed strings.Builder
+	for _, tag := range tags {
+		if tag.annotated != "" {
+			listed.WriteString("refs/tags/" + tag.name + " tag " + tag.annotated + "\n")
+		} else {
+			listed.WriteString("refs/tags/" + tag.name + " commit " + tag.commit + "\n")
+		}
+	}
+	return listed.String()
+}
+
+// githubTagObject answers gh api for an annotated tag's object as RefuseTaken reads it: the type and name of what it
+// points at, the commit.
+func githubTagObject(tags []fakeTag, object string) fakeAnswer {
+	for _, tag := range tags {
+		if tag.annotated == object {
+			return fakeAnswer{output: "commit " + tag.commit + "\n"}
+		}
+	}
+	return fakeAnswer{exit: 1, said: "gh: Not Found (HTTP 404)"}
 }
 
 // sha512Integrity is content's integrity as npm's registry spells a tarball's.
@@ -373,7 +413,7 @@ func TestReleaseRefusesAVersionAlreadyTagged(t *testing.T) {
 	if result.exit != 2 {
 		t.Fatalf("a version already tagged exits %d, want 2: %v", result.exit, result.steps())
 	}
-	if want := "refused by Version: the tag v0.2.41 exists already, so 0.2.41 is released once and not again"; result.reason() != want {
+	if want := "refused by Version: the tag v0.2.41 names " + shortCommit(fakeCommitID("elsewhere")) + ", and this release is of " + shortCommit(headCommitID) + ", so 0.2.41 is released once and not again"; result.reason() != want {
 		t.Errorf("the reason is %q, want %q", result.reason(), want)
 	}
 }
@@ -529,7 +569,7 @@ func TestReleaseFailsWhatNpmServesWithOtherBytes(t *testing.T) {
 
 func TestReleaseRefusesAVersionReleasedWhileItBuilt(t *testing.T) {
 	world := newReleaseWorld(t, changedHead())
-	world.remoteTags = append(world.remoteTags, "refs/tags/v0.2.43")
+	world.remoteTags = append(world.remoteTags, fakeTag{name: "v0.2.43", commit: fakeCommitID("later")})
 	tools := world.tools(t)
 	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
 	if result.exit != 2 || result.reason() != "refused by Npm: v0.2.43 is released already, and 0.2.41 is no higher" {
@@ -547,18 +587,18 @@ func TestRefuseTakenComparesVersionsByNumber(t *testing.T) {
 		version string
 		refused string
 	}{
-		{"refs/tags/v0.2.10", "0.2.9", "v0.2.10 is released already, and 0.2.9 is no higher"},
-		{"refs/tags/v0.2.9", "0.2.10", ""},
+		{"v0.2.10", "0.2.9", "v0.2.10 is released already, and 0.2.9 is no higher"},
+		{"v0.2.9", "0.2.10", ""},
 	} {
 		tools := &fakeTools{answer: func(command steward.ToolCommand, _ string) fakeAnswer {
 			if strings.TrimPrefix(command.Path, "/fake/bin/") != "gh" || command.Arguments[0] != "api" {
 				t.Errorf("RefuseTaken ran %s %s, want only gh api", command.Path, strings.Join(command.Arguments, " "))
 				return fakeAnswer{exit: 127}
 			}
-			return fakeAnswer{output: ordering.tagged + "\n"}
+			return fakeAnswer{output: githubRefs([]fakeTag{{name: ordering.tagged, commit: releasedCommit}})}
 		}}
 		result := inStep(t, t.TempDir(), tools, nil, nil, func(stepContext *steward.Context) error {
-			return RefuseTaken(stepContext, "example/tool", Versioning{Series: "0.2", Numbered: NumberedByPullRequest}, ordering.version)
+			return RefuseTaken(stepContext, "example/tool", Versioning{Series: "0.2", Numbered: NumberedByPullRequest}, ordering.version, headCommitID)
 		})
 		switch {
 		case ordering.refused != "" && (result.exit != 2 || result.reason() != "refused by Work: "+ordering.refused):

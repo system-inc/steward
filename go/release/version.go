@@ -225,6 +225,15 @@ type Planned struct {
 	// Reason says why.
 	Higher bool
 	Reason string
+	// Tagged is the commit the version's own tag names, an annotated tag peeled to it, empty when no tag names the
+	// version. A release on that commit stopped before it finished, which a run of it finishes (Finishes).
+	Tagged string
+}
+
+// Finishes says the version's own tag names commit and no release higher is tagged: a release of commit that stopped
+// after its tag was made, which a run of the same version on that commit finishes rather than refuses.
+func (planned Planned) Finishes(commit string) bool {
+	return planned.Tagged != "" && planned.Tagged == commit && planned.Highest.Number <= planned.Number
 }
 
 // PlanVersion is the version a release of the checkout would publish: the series and the highest merged pull request
@@ -258,7 +267,8 @@ func PlanVersion(git Git, versioning Versioning, handed string) (Planned, error)
 	return planNumber(git, versioning, number)
 }
 
-// planNumber holds the series' release numbered number against every release the repository tags.
+// planNumber holds the series' release numbered number against every release the repository tags, and reads the
+// commit its own tag names when there is one.
 func planNumber(git Git, versioning Versioning, number uint64) (Planned, error) {
 	planned := Planned{Version: versioning.Version(number), Number: number, Higher: true}
 	releases, failure := Releases(git, versioning)
@@ -268,12 +278,19 @@ func planNumber(git Git, versioning Versioning, number uint64) (Planned, error) 
 	if len(releases) > 0 {
 		planned.Highest = releases[0]
 	}
-	tagged, failure := gitOutput(git, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags/"+versioning.Tag(planned.Version))
+	tagged, failure := gitOutput(git, "for-each-ref", "--format="+releaseTagFormat, "refs/tags/"+versioning.Tag(planned.Version))
 	if failure != nil {
 		return Planned{}, failure
 	}
+	// The pattern names one tag, so one line answers; its last field is the commit, as Releases reads it.
+	if fields := strings.Fields(tagged); len(fields) >= 2 {
+		planned.Tagged = fields[len(fields)-1]
+	}
 	switch {
-	case strings.TrimSpace(tagged) != "":
+	case planned.Highest.Tag != "" && number < planned.Highest.Number:
+		planned.Higher = false
+		planned.Reason = fmt.Sprintf("%s is no higher than the newest release, %s", planned.Version, planned.Highest.Tag)
+	case planned.Tagged != "":
 		planned.Higher = false
 		planned.Reason = fmt.Sprintf("the tag %s exists already, so %s is released once and not again", versioning.Tag(planned.Version), planned.Version)
 	case planned.Highest.Tag != "" && number <= planned.Highest.Number:

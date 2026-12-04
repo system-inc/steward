@@ -227,7 +227,7 @@ func CrossBuild(stepContext *steward.Context, build Build, version string, commi
 			return Built{}, failure
 		}
 		if result.Failed() {
-			return Built{}, failStep(stepContext, record.Failure{
+			return Built{}, stepContext.Fail(record.Failure{
 				Where:   new(binary.Name),
 				Message: "go build of " + build.Command + " for " + target.String() + " failed",
 				Lines:   result.Lines(),
@@ -266,7 +266,7 @@ func readBackVersion(stepContext *steward.Context, build Build, built Built) err
 	first, _, _ := strings.Cut(said.String(), "\n")
 	want := build.versionLine(built.Version, built.Commit)
 	if result.Failed() || first != want {
-		return failStep(stepContext, record.Failure{
+		return stepContext.Fail(record.Failure{
 			Where:   new(binary.Name),
 			Message: fmt.Sprintf("%s --version says %q, and its stamps make %q, so the version wasn't stamped", binary.Name, first, want),
 			Lines:   result.Lines(),

@@ -109,7 +109,7 @@ func (declaration Declaration) Verb() *steward.Verb {
 			return failure
 		}},
 		{Name: StepChanged, Phase: record.PhasePreflight, Description: "something the release ships changed since the last release", Run: func(stepContext *steward.Context) error {
-			return CheckChanged(stepContext, declaration.Versioning, declaration.Shipped)
+			return CheckChanged(stepContext, declaration.Versioning, declaration.Shipped, run.version)
 		}},
 		{Name: StepBinaries, Phase: record.PhaseBuild, Description: "cross-builds every target with the pinned toolchain", Run: func(stepContext *steward.Context) error {
 			built, failure := CrossBuild(stepContext, declaration.Build, run.version, run.commit)
@@ -159,7 +159,7 @@ func (declaration Declaration) Verb() *steward.Verb {
 				return failure
 			}},
 			steward.Step{Name: StepNpm, Phase: record.PhasePublish, Description: "publishes every package to npm with provenance, the dispatcher last", Run: func(stepContext *steward.Context) error {
-				return PublishNpm(stepContext, declaration.Page.Repository, declaration.Versioning, run.packed)
+				return PublishNpm(stepContext, declaration.Page.Repository, declaration.Versioning, run.packed, run.commit)
 			}},
 		)
 	}
@@ -176,8 +176,9 @@ func (declaration Declaration) Verb() *steward.Verb {
 
 // CheckVersion reads the version release was handed and holds it to the checkout: it must be of the series; numbered
 // by pull request, its number must be the highest merged on HEAD's first-parent history, or the commit judged isn't
-// the one the version names and the step fails; and it must be higher than every release tagged, with no tag of its
-// own, or the run is refused. The working tree must hold nothing HEAD doesn't, ignored files aside, or the step fails
+// the one the version names and the step fails; and it must be higher than every other release tagged, or the run is
+// refused. Its own tag refuses it on any commit but HEAD's; on HEAD's it is a release that stopped after tagging, and
+// the run says it finishes it, since the steps after check what was published and publish only what is missing. The working tree must hold nothing HEAD doesn't, ignored files aside, or the step fails
 // naming each path, since go builds the working tree while the release stamps and tags HEAD. It answers the version
 // and HEAD's commit.
 func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, string, error) {
@@ -200,7 +201,7 @@ func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, 
 			return "", "", failure
 		}
 		if highest != number {
-			return "", "", failStep(stepContext, record.Failure{
+			return "", "", stepContext.Fail(record.Failure{
 				Message: fmt.Sprintf("%s names pull request %d, and the checkout at %s holds %d as its highest merged, so it isn't the commit that version names", version, number, shortCommit(commit), highest),
 			})
 		}
@@ -209,7 +210,12 @@ func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, 
 	if failure != nil {
 		return "", "", failure
 	}
-	if !planned.Higher {
+	switch {
+	case planned.Finishes(commit):
+		_, _ = fmt.Fprintf(stepContext.StandardOutput, "the tag %s names %s already, so this run finishes that release: what is published already is checked against this build, and what is missing is published\n", versioning.Tag(version), shortCommit(commit))
+	case planned.Tagged != "" && planned.Tagged != commit && planned.Highest.Number <= number:
+		return "", "", steward.Refuse(fmt.Sprintf("the tag %s names %s, and this release is of %s, so %s is released once and not again", versioning.Tag(version), shortCommit(planned.Tagged), shortCommit(commit), version))
+	case !planned.Higher:
 		return "", "", steward.Refuse(planned.Reason)
 	}
 	changes, failure := workingTreeChanges(git)
@@ -217,7 +223,7 @@ func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, 
 		return "", "", failure
 	}
 	if len(changes) > 0 {
-		return "", "", failStep(stepContext, record.Failure{
+		return "", "", stepContext.Fail(record.Failure{
 			Message: fmt.Sprintf("the working tree holds what HEAD, %s, doesn't, so what builds wouldn't be the commit %s tags", shortCommit(commit), versioning.Tag(version)),
 			Lines:   record.FailureLines(changes),
 		})
@@ -227,10 +233,16 @@ func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, 
 
 // CheckChanged refuses the run when nothing the release ships changed since the last release in the checkout's
 // history, saying what it compared, so a release always means different bits and a run of nothing publishes nothing.
-func CheckChanged(stepContext *steward.Context, versioning Versioning, shipped []Shipped) error {
+// When that last release is version's own, tagged on HEAD by a run that stopped before it finished, this run finishes
+// it, and the change the run that tagged it found stands: HEAD compared with its own tag would always be unchanged.
+func CheckChanged(stepContext *steward.Context, versioning Versioning, shipped []Shipped, version string) error {
 	changes, failure := ShippedChanged(GitThrough(stepContext), versioning, shipped)
 	if failure != nil {
 		return failure
+	}
+	if changes.Since.Tag == versioning.Tag(version) && changes.Since.Commit == changes.Head {
+		_, _ = fmt.Fprintf(stepContext.StandardOutput, "%s is HEAD's own tag, so the release it names is finished, judged changed by the run that tagged it\n", changes.Since.Tag)
+		return nil
 	}
 	_, _ = fmt.Fprintln(stepContext.StandardOutput, changes.Said())
 	_, _ = fmt.Fprintln(stepContext.StandardOutput, changes.Line())
@@ -326,25 +338,11 @@ func CheckExpectedSums(stepContext *steward.Context, built Built) error {
 		return steward.Refuse("--" + ExpectSumsFlag + " names a file that can't be read: " + unwrapPath(failure).Error())
 	}
 	if differing := SumsDiffer(expected, sums); differing != nil {
-		return failStep(stepContext, record.Failure{
+		return stepContext.Fail(record.Failure{
 			Message: "the binaries as built differ from the " + SumsFileName + " --" + ExpectSumsFlag + " names, so the two builders didn't build the same bytes",
 			Lines:   record.FailureLines(differing),
 		})
 	}
 	_, _ = fmt.Fprintln(stepContext.StandardOutput, "the binaries as built sum to the "+SumsFileName+" --"+ExpectSumsFlag+" names, byte for byte")
 	return nil
-}
-
-// errFailureRecorded is what failStep answers once the step's Failure is recorded.
-var errFailureRecorded = errors.New("release: the step recorded why it failed")
-
-// failStep records failure and answers an error, for a helper whose caller goes on to more work: Failure answers nil
-// once it is written, which a caller checking, packing or publishing one thing after another would read as a pass and
-// carry on past. The steward reads a step that recorded a Failure as failed whatever it returns, so the error adds no
-// second reason to the record.
-func failStep(stepContext *steward.Context, failure record.Failure) error {
-	if written := stepContext.Failure(failure); written != nil {
-		return written
-	}
-	return errFailureRecorded
 }
