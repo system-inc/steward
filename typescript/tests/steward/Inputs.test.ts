@@ -1,10 +1,12 @@
-// Holds the run to what STEWARD_REPLAY and the reading of the inputs promise beyond the conformance fixtures: under
-// None nothing replayed passes, and a step that changes the variables later moves nothing a later step is handed.
+// Holds the run to what STEWARD_REPLAY, the reading of the inputs and Context.fail promise beyond the conformance
+// fixtures: under None nothing replayed passes, a step that changes the variables later moves nothing a later step is
+// handed, and a helper that fails stops its caller.
 
 import { afterAll, describe, expect, test } from 'vitest';
 
+import type { Context } from '../../source/steward/Context.ts';
 import type { Inputs } from '../../source/steward/Inputs.ts';
-import { messageOf } from '../../source/steward/Outcomes.ts';
+import { messageOf, StepEnded, StepFailed } from '../../source/steward/Outcomes.ts';
 import { recordOf, runVerb, Scratch, stepOf, verifyProject } from './Support.ts';
 
 const scratch = new Scratch('steward-inputs-');
@@ -74,5 +76,38 @@ describe('the inputs', function () {
         expect(seen[0]?.base).toBe(exampleBase);
         expect(seen[0]?.replay).toBe('Kept');
         expect(seen[0]?.event).toBe('Ask');
+    });
+});
+
+describe('context.fail', function () {
+    // A helper that fails through fail hands its caller StepFailed rather than nothing, so the caller stops before what
+    // the failed check guarded, and the step ends Failed with that one Failure and no second one for what it threw.
+    // fail on a step that has ended throws StepEnded.
+    test('stops the caller, with one Failure', async function () {
+        let late: Context | undefined;
+        let answer: StepFailed | undefined;
+        let published = false;
+        const project = verifyProject(
+            stepOf('Publish', 'Test', async function (context) {
+                late = context;
+                const check = function (): StepFailed | undefined {
+                    return context.fail({ message: "the registry didn't answer", rerun: 'npm view example' });
+                };
+                answer = check();
+                if(answer !== undefined) {
+                    throw answer;
+                }
+                published = true;
+                return undefined;
+            }),
+        );
+        const ran = await runVerb(project, { arguments: ['verify'], directory: scratch.directory() });
+        expect(ran.exit).toBe(1);
+        expect(recordOf(ran)).toEqual(['Begin Verify', 'Started Publish', "Failure Publish: the registry didn't answer", 'Ended Publish Failed', 'End Failed']);
+        expect(answer).toBeInstanceOf(StepFailed);
+        expect(published).toBe(false);
+        expect(function () {
+            late?.fail({ message: 'too late' });
+        }).toThrow(StepEnded);
     });
 });

@@ -11,7 +11,7 @@ import type { ByteSink, RecordWriter } from '../record/Writer.ts';
 import type { Invocation } from './Arguments.ts';
 import type { Inputs } from './Inputs.ts';
 import { VariableReplay } from './Inputs.ts';
-import { StepEnded } from './Outcomes.ts';
+import { StepEnded, StepFailed } from './Outcomes.ts';
 import type { Environment, Project, Step } from './Project.ts';
 import type { Tool } from './Tools.ts';
 import { awaitOutput, DefaultHeldOutputBoundMilliseconds, RootLines, TailBuffer, ToolOutputKept, ToolResult, toolDirectory, toolVariables } from './Tools.ts';
@@ -112,8 +112,18 @@ export class Context {
         this.write({ ...finding, type: 'Finding', step: this.step.name });
     }
 
-    // Records why the step failed. A step that records a Failure ends Failed even when it returns, since a record that
-    // says why a step failed is never read as a pass.
+    // Records why the step failed, and answers StepFailed for the step to throw. It is the way to fail a step: a helper
+    // that fails through it hands its caller an error, so the caller stops there instead of going on to publish or land
+    // what the failed check was guarding. Once the step has ended it throws StepEnded.
+    fail(failure: Omit<Failure, 'type' | 'step'>): StepFailed {
+        this.failure(failure);
+        return new StepFailed();
+    }
+
+    // Records why the step failed and returns, so a step that names each of several failures, such as every failing
+    // test, records them all before it ends. A step that records a Failure ends Failed even when it returns, since a
+    // record that says why a step failed is never read as a pass. A step that fails once, or a helper that fails for
+    // its caller, uses fail instead, whose answer stops the caller.
     failure(failure: Omit<Failure, 'type' | 'step'>): void {
         const written: Failure = { ...failure, type: 'Failure', step: this.step.name };
         this.write(written);

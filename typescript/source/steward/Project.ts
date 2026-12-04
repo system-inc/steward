@@ -49,7 +49,8 @@ export interface Verb {
 
 // How a step says it ended when it returns: Passed, or Replayed when its verdict was read from a kept one whose every
 // input matches rather than run again, which counts as passed. Returning nothing is Passed. A step that throws Refuse
-// or NotNow ends the verb that way, and any other throw is Failed.
+// or NotNow ends the verb that way, and any other throw is Failed. A step fails with a reason of its own by throwing
+// what Context.fail answers.
 export type StepVerdict = 'Passed' | 'Replayed';
 
 // One step of a verb, with the project's own name for it and the phase it belongs to.

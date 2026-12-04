@@ -34,6 +34,15 @@ export class StepEnded extends Error {
     }
 }
 
+// What Context.fail answers once the step's Failure is recorded, for the step to throw. A step that throws it ends
+// Failed with that Failure alone, since the Failure already says why.
+export class StepFailed extends Error {
+    constructor() {
+        super('steward: the step recorded why it failed');
+        this.name = 'StepFailed';
+    }
+}
+
 // A thrown value in words: an Error's message, or the value as text.
 export function messageOf(thrown: unknown): string {
     if(thrown instanceof Error) {
