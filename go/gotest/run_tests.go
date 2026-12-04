@@ -634,7 +634,7 @@ func (stream *invocationStream) racesSaid(report *packageReport) string {
 }
 
 // rerun is the command that runs one package's tests as this go test ran them, those run selects, or every one when
-// run is empty: with -race for a race run.
+// run is empty: with -race for a race run, and the pass's -skip for a pass that skips some.
 func (stream *invocationStream) rerun(importPath string, run string) string {
 	arguments := []string{"test"}
 	if stream.invocation.race {
@@ -642,6 +642,9 @@ func (stream *invocationStream) rerun(importPath string, run string) string {
 	}
 	if run != "" {
 		arguments = append(arguments, "-run", run)
+	}
+	if stream.invocation.skip != "" {
+		arguments = append(arguments, "-skip", stream.invocation.skip)
 	}
 	return stream.runner.command(append(arguments, stream.runner.packageArgument(importPath)))
 }
