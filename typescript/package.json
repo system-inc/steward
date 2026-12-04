@@ -2,7 +2,7 @@
     "name": "@system-inc/steward",
     "version": "0.0.0",
     "description": "The steward contract for TypeScript projects: the record, the verbs' skeleton and a test kit for vitest.",
-    "license": "UNLICENSED",
+    "license": "MIT OR Apache-2.0",
     "type": "module",
     "engines": {
         "node": ">=24.14.1"
@@ -14,7 +14,9 @@
         }
     },
     "files": [
-        "build"
+        "build",
+        "LICENSE-MIT",
+        "LICENSE-APACHE"
     ],
     "scripts": {
         "build": "node --eval \"require('node:fs').rmSync('build', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
