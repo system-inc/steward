@@ -54,6 +54,32 @@ func installPackages(stepContext *steward.Context) error {
 	})
 }
 
+// buildJavaScript builds the TypeScript package as it is packed, JavaScript with a declaration beside each file, so a
+// change that can't be built fails here rather than in a project that installs it. The build is checked and never
+// committed: it lands in the package's build directory, which git ignores.
+func buildJavaScript(stepContext *steward.Context) error {
+	result, failure := stepContext.RunTool(steward.Tool{Name: "pnpm", Arguments: []string{"run", "build"}, Directory: typescriptPackage})
+	if failure != nil {
+		return failure
+	}
+	outcome := record.StepPassed
+	if result.Failed() {
+		outcome = record.StepFailed
+	}
+	if failure := stepContext.Unit(record.UnitEnded{Name: typescriptPackage, Outcome: outcome, Seconds: result.Seconds}); failure != nil {
+		return failure
+	}
+	if !result.Failed() {
+		return nil
+	}
+	return stepContext.Fail(record.Failure{
+		Where:   new(typescriptPackage),
+		Message: "the TypeScript package doesn't build to JavaScript",
+		Lines:   result.Lines(),
+		Rerun:   new(shellCommand("pnpm", "--dir", typescriptPackage, "run", "build")),
+	})
+}
+
 // typeFindingPattern is one error tsc prints: a file, its line and column, and what it found.
 var typeFindingPattern = regexp.MustCompile(`^([^\s(]+\.ts)\((\d+),(\d+)\): (.+)$`)
 

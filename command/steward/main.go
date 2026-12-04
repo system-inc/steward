@@ -37,6 +37,7 @@ var project = steward.Project{
 		{Name: "Node", Phase: record.PhasePreflight, Run: checkNode, Description: "the node on the path is the version the TypeScript package is judged with"},
 		{Name: "Build", Phase: record.PhaseBuild, Run: buildModules, Description: "every Go module builds, so a compile error stops the run before the tests"},
 		{Name: "Packages", Phase: record.PhaseBuild, Run: installPackages, Description: "the TypeScript package's dependencies are laid as its lockfile pins them"},
+		{Name: "JavaScript", Phase: record.PhaseBuild, Run: buildJavaScript, Description: "the TypeScript package builds to JavaScript with a type declaration beside each file, as it is packed"},
 		{Name: "Vet", Phase: record.PhaseCheck, Run: vetModules, Description: "go vet finds nothing in any module"},
 		{Name: "Types", Phase: record.PhaseCheck, Run: checkTypes, Description: "tsc finds nothing in the TypeScript package, under its strict checks"},
 		{Name: "Fixtures", Phase: record.PhaseCheck, Run: checkFixtures, Description: "every conformance fixture is what the case that writes it writes"},
