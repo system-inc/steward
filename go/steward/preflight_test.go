@@ -72,7 +72,7 @@ func runPreflight(t *testing.T, root string, variables map[string]string, steps 
 	if failure != nil || read.Answer != record.AnswerRead {
 		t.Fatalf("the record doesn't read: %v %v\n%s", failure, read.Refusal, standardOutput.String())
 	}
-	ran := firstParentRun{exit: exit, stderr: standardError.String()}
+	ran := firstParentRun{exit: exit, stdout: standardOutput.String(), stderr: standardError.String()}
 	for _, object := range read.Objects {
 		switch typed := object.Object.(type) {
 		case record.StepStarted:
