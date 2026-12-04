@@ -47,31 +47,19 @@ func checkFirstParent(stepContext *Context) error {
 	if inputs.Base == nil {
 		return Refuse(VariableBase + " is unset, and the first parent check needs the base to hold the candidate to")
 	}
-	candidate := inputs.Candidate
-	if candidate == nil {
-		candidate = readHead(stepContext.WorkingDirectory)
-	}
-	if candidate == nil {
-		return Refuse(fmt.Sprintf("%s is unset and the checkout's HEAD can't be read, so there is no candidate to hold to %s", VariableCandidate, VariableBase))
-	}
-	gitDirectory, found := gitDirectoryOf(stepContext.WorkingDirectory)
-	source := "the checkout's history"
-	if inputs.History != nil {
-		gitDirectory, found = historyGitDirectory(stepContext.WorkingDirectory, *inputs.History), true
-		source = VariableHistory
-	}
-	if !found {
-		return Refuse(fmt.Sprintf("the checkout holds no git directory and %s is unset, so the candidate %s can't be read", VariableHistory, *candidate))
-	}
-	parent, failure := readFirstParent(gitDirectory, *candidate)
+	judged, failure := readCandidateHistory(stepContext)
 	if failure != nil {
-		return Refuse(fmt.Sprintf("the candidate %s can't be read from %s: %v", *candidate, source, failure))
+		return failure
+	}
+	parent, failure := readFirstParent(judged.gitDirectory, judged.candidate)
+	if failure != nil {
+		return Refuse(fmt.Sprintf("the candidate %s can't be read from %s: %v", judged.candidate, judged.source, failure))
 	}
 	if parent == nil {
-		return fmt.Errorf("the candidate %s has no parent, and %s is %s, so it isn't a merge laid on the base", *candidate, VariableBase, *inputs.Base)
+		return fmt.Errorf("the candidate %s has no parent, and %s is %s, so it isn't a merge laid on the base", judged.candidate, VariableBase, *inputs.Base)
 	}
 	if *parent != *inputs.Base {
-		return fmt.Errorf("the candidate %s has the first parent %s, and %s is %s, so it isn't the merge laid on the base", *candidate, *parent, VariableBase, *inputs.Base)
+		return fmt.Errorf("the candidate %s has the first parent %s, and %s is %s, so it isn't the merge laid on the base", judged.candidate, *parent, VariableBase, *inputs.Base)
 	}
 	return nil
 }
