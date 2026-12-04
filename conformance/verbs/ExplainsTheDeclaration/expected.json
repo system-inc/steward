@@ -1,0 +1,85 @@
+{
+    "exit": 0,
+    "record": {
+        "answer": "Read",
+        "outcome": "Passed",
+        "notes": [],
+        "objects": [
+            {
+                "type": "Begin",
+                "format": "StewardRecord",
+                "version": 1,
+                "verb": "Explain",
+                "project": "example"
+            },
+            {
+                "type": "Declaration",
+                "verbs": {
+                    "Verify": {
+                        "steps": [
+                            {
+                                "name": "Format",
+                                "phase": "Preflight"
+                            },
+                            {
+                                "name": "Compile",
+                                "phase": "Build"
+                            },
+                            {
+                                "name": "Tests",
+                                "phase": "Test"
+                            },
+                            {
+                                "name": "Speed",
+                                "phase": "Measure"
+                            }
+                        ]
+                    },
+                    "Measure": {
+                        "steps": [
+                            {
+                                "name": "Quiet",
+                                "phase": "Preflight"
+                            },
+                            {
+                                "name": "Speed",
+                                "phase": "Measure"
+                            }
+                        ]
+                    }
+                },
+                "toolchains": {
+                    "go": "1.27.4"
+                },
+                "inputs": [
+                    "STEWARD_EVENT",
+                    "STEWARD_CANDIDATE",
+                    "STEWARD_HISTORY",
+                    "STEWARD_TASK",
+                    "STEWARD_BASELINE",
+                    "STEWARD_CACHE",
+                    "EXAMPLE_ROOT"
+                ],
+                "metrics": [
+                    {
+                        "name": "warm root",
+                        "unit": "s",
+                        "better": "Lower"
+                    }
+                ],
+                "events": {
+                    "BlockBuilt": {
+                        "block": "String",
+                        "units": "Number",
+                        "vouched": "Boolean"
+                    }
+                }
+            },
+            {
+                "type": "End",
+                "outcome": "Passed"
+            }
+        ]
+    },
+    "framesOnStandardOutput": true
+}
