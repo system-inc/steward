@@ -18,6 +18,11 @@
                     "Verify": {
                         "steps": [
                             {
+                                "name": "FirstParent",
+                                "phase": "Preflight",
+                                "description": "<any>"
+                            },
+                            {
                                 "name": "Format",
                                 "phase": "Preflight"
                             },
@@ -33,10 +38,12 @@
                 "inputs": [
                     "STEWARD_EVENT",
                     "STEWARD_CANDIDATE",
+                    "STEWARD_BASE",
                     "STEWARD_HISTORY",
                     "STEWARD_TASK",
                     "STEWARD_BASELINE",
-                    "STEWARD_CACHE"
+                    "STEWARD_CACHE",
+                    "STEWARD_REPLAY"
                 ],
                 "metrics": [],
                 "events": {}

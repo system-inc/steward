@@ -153,7 +153,11 @@ func verbCaseAgrees(t *testing.T, caseDirectory string) bool {
 		t.Errorf("reading expected.json: %v", failure)
 		return false
 	}
-	project, failure := buildProject(given.Project)
+	variables := given.Variables
+	if variables == nil {
+		variables = map[string]string{}
+	}
+	project, failure := buildProject(given.Project, variables)
 	if failure != nil {
 		t.Errorf("building the project: %v", failure)
 		return false
@@ -168,10 +172,6 @@ func verbCaseAgrees(t *testing.T, caseDirectory string) bool {
 		if failure := os.WriteFile(full, []byte(content), 0o644); failure != nil {
 			t.Fatal(failure)
 		}
-	}
-	variables := given.Variables
-	if variables == nil {
-		variables = map[string]string{}
 	}
 	standardOutput, standardError := &lockedBuffer{}, &lockedBuffer{}
 	exit := steward.Run(project, given.Arguments, steward.Environment{
@@ -233,8 +233,9 @@ var verbsByWord = map[string]func(*steward.Project) **steward.Verb{
 	"generate": func(project *steward.Project) **steward.Verb { return &project.Generate },
 }
 
-// buildProject builds the Project a case's script declares, each step doing its actions in order.
-func buildProject(script scriptedProject) (steward.Project, error) {
+// buildProject builds the Project a case's script declares, each step doing its actions in order. variables are
+// the ones the steward is handed, which a SetVariable action sets as a step setting a process variable would.
+func buildProject(script scriptedProject, variables map[string]string) (steward.Project, error) {
 	project := steward.Project{
 		Name:       script.Name,
 		Toolchains: script.Toolchains,
@@ -256,7 +257,7 @@ func buildProject(script scriptedProject) (steward.Project, error) {
 		}
 		verb := &steward.Verb{Flags: scripted.Flags, Deadline: time.Duration(scripted.DeadlineMilliseconds) * time.Millisecond}
 		for _, scriptedStep := range scripted.Steps {
-			actions, failure := buildActions(scriptedStep.Does)
+			actions, failure := buildActions(scriptedStep.Does, variables)
 			if failure != nil {
 				return steward.Project{}, fmt.Errorf("%s step %s: %w", word, scriptedStep.Name, failure)
 			}
@@ -278,14 +279,14 @@ func buildProject(script scriptedProject) (steward.Project, error) {
 type stepAction func(*steward.Context) error
 
 // buildActions reads each action of a step, an object of one key naming it, into what it does.
-func buildActions(does []map[string]json.RawMessage) ([]stepAction, error) {
+func buildActions(does []map[string]json.RawMessage, variables map[string]string) ([]stepAction, error) {
 	actions := make([]stepAction, 0, len(does))
 	for index, scripted := range does {
 		if len(scripted) != 1 {
 			return nil, fmt.Errorf("action %d names %d actions, and an action is an object of one key", index+1, len(scripted))
 		}
 		for name, fields := range scripted {
-			action, failure := buildAction(name, fields)
+			action, failure := buildAction(name, fields, variables)
 			if failure != nil {
 				return nil, fmt.Errorf("action %d, %s: %w", index+1, name, failure)
 			}
@@ -303,9 +304,42 @@ func decodeFields(fields json.RawMessage, value any) error {
 	return decoder.Decode(value)
 }
 
-// buildAction maps one action of the closed set onto what a step is handed.
-func buildAction(name string, fields json.RawMessage) (stepAction, error) {
+// buildAction maps one action of the closed set onto what a step is handed. variables are the steward's, which
+// SetVariable sets.
+func buildAction(name string, fields json.RawMessage, variables map[string]string) (stepAction, error) {
 	switch name {
+	case "SetVariable":
+		var given struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		}
+		// Steps run one after another, each finished before the next begins, so a later step's read of the map
+		// follows this write.
+		return func(*steward.Context) error {
+			variables[given.Name] = given.Value
+			return nil
+		}, decodeFields(fields, &given)
+	case "ExpectReplay":
+		var given struct {
+			Value steward.Replay `json:"value"`
+		}
+		return func(stepContext *steward.Context) error {
+			if stepContext.Inputs.Replay != given.Value {
+				return fmt.Errorf("the step was handed the replay %s, and expected %s", stepContext.Inputs.Replay, given.Value)
+			}
+			return nil
+		}, decodeFields(fields, &given)
+	case "ExpectBase":
+		var given struct {
+			Value *string `json:"value"`
+		}
+		return func(stepContext *steward.Context) error {
+			handed := stepContext.Inputs.Base
+			if (handed == nil) != (given.Value == nil) || (handed != nil && *handed != *given.Value) {
+				return fmt.Errorf("the step was handed the base %v, and expected %v", describedCommit(handed), describedCommit(given.Value))
+			}
+			return nil
+		}, decodeFields(fields, &given)
 	case "Pass":
 		return func(*steward.Context) error { return nil }, decodeFields(fields, &struct{}{})
 	case "Fail":
@@ -475,6 +509,14 @@ func buildAction(name string, fields json.RawMessage) (stepAction, error) {
 		}, decodeFields(fields, &given)
 	}
 	return nil, errors.New("no action has this name")
+}
+
+// describedCommit is a commit in words, none when it is nil.
+func describedCommit(commit *string) string {
+	if commit == nil {
+		return "none"
+	}
+	return *commit
 }
 
 // readRunRecord reads the record the run wrote, as the reader's answer in expected.json's shape: from the file
