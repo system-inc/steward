@@ -3,6 +3,7 @@
 import type { Verb as RecordVerb } from '../record/Objects.ts';
 import { PhaseOrder } from '../record/Objects.ts';
 import { declarationOf, describeSteps } from './Explain.ts';
+import { FirstParentStepName } from './FirstParent.ts';
 import { checkToolchainVersions } from './Machine.ts';
 import { writeText } from './Output.ts';
 import type { Flag, Project, Verb } from './Project.ts';
@@ -227,6 +228,9 @@ export function validateProject(project: Project): string | undefined {
         for(const [index, step] of held.steps.entries()) {
             if(step.name === '') {
                 return "the project's " + known.word + ' step ' + String(index + 1) + ' has no name';
+            }
+            if(step.name === FirstParentStepName) {
+                return "the project's " + known.word + ' names a step ' + step.name + ", which is the library's own step's name";
             }
             if(names.has(step.name)) {
                 return "the project's " + known.word + ' names two steps ' + JSON.stringify(step.name) + ', and a record holds each name once';

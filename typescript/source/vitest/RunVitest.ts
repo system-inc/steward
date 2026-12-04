@@ -76,9 +76,12 @@ export async function runVitest(context: Context, plan: VitestPlan): Promise<Vit
         const runDirectory = directory === '' ? context.workingDirectory : NodePath.join(context.workingDirectory, ...directory.split('/'));
         const program = programOf(plan.program ?? 'node_modules/.bin/vitest', context.workingDirectory, runDirectory);
         const failFast = plan.failFast ?? true;
+        // STEWARD_REPLAY needs nothing here: vitest keeps no results to replay a test file from, so every file runs on
+        // Kept as it does on None, and the kit never names a unit Replayed.
+        const failFastArguments = failFast ? ['--bail=1'] : [];
         const tool = await context.runTool({
             name: program,
-            arguments: ['run', '--reporter=json', '--outputFile.json=' + reportPath, '--includeTaskLocation', ...(failFast ? ['--bail=1'] : []), ...(plan.arguments ?? [])],
+            arguments: ['run', '--reporter=json', '--outputFile.json=' + reportPath, '--includeTaskLocation', ...failFastArguments, ...(plan.arguments ?? [])],
             ...(directory !== '' ? { directory: directory } : {}),
             ...(plan.variables !== undefined ? { variables: plan.variables } : {}),
         });

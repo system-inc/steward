@@ -51,14 +51,17 @@ function explainedProject(): Project {
 
 describe('help', function () {
     // A verb's help lists its steps in the order they run, each with its description lined up, as explain says them,
-    // and runs nothing and writes no record.
+    // the library's FirstParent among them, and runs nothing and writes no record.
     test('says the steps in the order they run', async function () {
         const journal: string[] = [];
         const project = explainedProject();
         const watched: Project = { ...project, verify: { steps: (project.verify?.steps ?? []).map((step: Step) => ({ ...step, run: stepOf(step.name, step.phase, step.run, journal).run })) } };
         const ran = await runVerb(watched, { arguments: ['verify', '--help'], directory: scratch.directory() });
         expect(ran.exit).toBe(0);
-        expect(ran.standardOutput).toContain('Steps, in order:\n  Build      Compile  builds every package\n  Test       Tests\n  Test       Reader\n');
+        expect(ran.standardOutput).toContain(
+            "Steps, in order:\n  Preflight  FirstParent  the library's own step, run on Land with STEWARD_BASE set and on no other run: the candidate's first parent is that base\n" +
+                '  Build      Compile      builds every package\n  Test       Tests\n  Test       Reader\n',
+        );
         expect(ran.standardOutput).not.toContain('steward-record');
         expect(journal).toEqual([]);
     });

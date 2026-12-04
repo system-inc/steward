@@ -5,11 +5,11 @@ import * as NodePath from 'node:path';
 
 import { compareCodePoints } from '../record/Encode.ts';
 import type { Artifact, Begin, Declaration, DeclaredStep, DeclaredVerb, End, Failure, Finding, Landing, Metric, Phase, StepEnded } from '../record/Objects.ts';
-import { PhaseOrder } from '../record/Objects.ts';
 import type { NoteKind, Reason, Refusal } from '../record/Reasons.ts';
 import type { ReadResult } from '../record/Reader.ts';
 import { readFile, readLog } from '../record/Reader.ts';
 import { causeOf } from './Context.ts';
+import { orderedSteps } from './FirstParent.ts';
 import { StewardVariables } from './Inputs.ts';
 import { plain } from './Output.ts';
 import type { Project } from './Project.ts';
@@ -23,7 +23,10 @@ const declaredVerbs: ReadonlyArray<{ readonly verb: DeclaredVerb['verb']; readon
 ];
 
 // What the project checks and needs, as explain's record holds it. Its inputs name every STEWARD_ variable, since run
-// reads each of them strictly before any step, and then the project's own.
+// reads each of them strictly before any step, and then the project's own. Each verb's steps hold the library's
+// FirstParent, since any verb that runs steps may run on Land with a base, and a record that shows a step the
+// declaration never named would leave a person asking where it came from; its description says it is the library's
+// and when it runs.
 export function declarationOf(project: Project): Declaration {
     const verbs: DeclaredVerb[] = [];
     for(const known of declaredVerbs) {
@@ -31,7 +34,7 @@ export function declarationOf(project: Project): Declaration {
         if(held === undefined) {
             continue;
         }
-        const steps = [...held.steps].sort((first, second) => PhaseOrder.indexOf(first.phase) - PhaseOrder.indexOf(second.phase));
+        const steps = orderedSteps(held, true);
         verbs.push({
             verb: known.verb,
             steps: steps.map((step) => ({ name: step.name, phase: step.phase, ...(step.description !== undefined && step.description !== '' ? { description: step.description } : {}) })),

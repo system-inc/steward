@@ -10,6 +10,7 @@ import { isLowercaseHex, isRelativePath } from '../record/Shape.ts';
 import type { ByteSink, RecordWriter } from '../record/Writer.ts';
 import type { Invocation } from './Arguments.ts';
 import type { Inputs } from './Inputs.ts';
+import { VariableReplay } from './Inputs.ts';
 import { StepEnded } from './Outcomes.ts';
 import type { Environment, Project, Step } from './Project.ts';
 import type { Tool } from './Tools.ts';
@@ -92,8 +93,12 @@ export class Context {
         return this.failed;
     }
 
-    // Records one unit of the step's work finished: a test file, a target's build.
+    // Records one unit of the step's work finished: a test file, a target's build. A Replayed unit is refused when
+    // STEWARD_REPLAY is None, since that run reads nothing kept and every unit runs.
     unit(unit: Omit<UnitEnded, 'type' | 'step'>): void {
+        if(unit.outcome === 'Replayed' && this.inputs.replay === 'None') {
+            throw new Error('steward: the unit ' + JSON.stringify(unit.name) + ' says it was replayed, and ' + VariableReplay + ' is None, so every unit runs');
+        }
         this.write({ ...unit, type: 'UnitEnded', step: this.step.name });
     }
 

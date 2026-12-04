@@ -5,7 +5,6 @@ import * as NodeFileSystem from 'node:fs';
 import * as NodePath from 'node:path';
 
 import type { Failure, Landing, Machine, Outcome, Verb as RecordVerb } from '../record/Objects.ts';
-import { PhaseOrder } from '../record/Objects.ts';
 import type { RecordObject } from '../record/Objects.ts';
 import { relativeToRoots } from '../record/Roots.ts';
 import type { ByteSink } from '../record/Writer.ts';
@@ -13,11 +12,12 @@ import { RecordWriter } from '../record/Writer.ts';
 import type { Invocation } from './Arguments.ts';
 import { FlagDryRun, parseArguments, RecordToLog, validateProject, writeHelp } from './Arguments.ts';
 import { readHead } from './Checkout.ts';
+import { orderedSteps } from './FirstParent.ts';
 import type { RunState } from './Context.ts';
 import { causeOf, Context } from './Context.ts';
 import { declarationOf, explainRecordAt, describeDeclaration } from './Explain.ts';
 import type { Inputs } from './Inputs.ts';
-import { readInputs, VariableCandidate } from './Inputs.ts';
+import { readInputs, VariableCandidate, VariableReplay } from './Inputs.ts';
 import { readMachine } from './Machine.ts';
 import { messageOf, NotNow, Refuse } from './Outcomes.ts';
 import { LineGuard, plain, writeText } from './Output.ts';
@@ -170,7 +170,7 @@ class VerbRun implements RunState {
     readonly held: Verb | undefined;
     readonly roots: ReadonlyArray<string>;
     readonly started: number;
-    inputs: Inputs = { event: 'Ask' };
+    inputs: Inputs = { event: 'Ask', replay: 'Kept' };
     landing: Landing | undefined = undefined;
     readonly generatedChanged: string[] = [];
     // The first object the skeleton couldn't write. A record that doesn't read whole is no record, so a run that would
@@ -274,8 +274,9 @@ class VerbRun implements RunState {
         if(held === undefined) {
             return 'Refused';
         }
-        // A stable sort keeps the project's own order within a phase.
-        const steps = [...held.steps].sort((first, second) => PhaseOrder.indexOf(first.phase) - PhaseOrder.indexOf(second.phase));
+        // The FirstParent step exists only on Land with a base: on any other run there is no merge to hold the candidate
+        // to.
+        const steps = orderedSteps(held, this.inputs.event === 'Land' && this.inputs.base !== undefined);
         const verbController = new AbortController();
         const deadline = held.deadlineMilliseconds;
         const timer = deadline !== undefined && deadline > 0 ? setTimeout(() => verbController.abort(new Error('the deadline passed')), deadline) : undefined;
@@ -404,6 +405,13 @@ class VerbRun implements RunState {
             return 'NotNow';
         }
         if(stepRecordedFailure) {
+            this.endStep(step, 'Failed', seconds, '');
+            return 'Failed';
+        }
+        if(first.kind === 'Returned' && first.verdict === 'Replayed' && this.inputs.replay === 'None') {
+            // A run that reads nothing kept has no verdict to replay, so a step that says it replayed one judged nothing
+            // this run can trust, and fails closed.
+            this.writeFailure(step, 'the step says its verdict was replayed, and ' + VariableReplay + ' is None, so nothing kept may be replayed');
             this.endStep(step, 'Failed', seconds, '');
             return 'Failed';
         }

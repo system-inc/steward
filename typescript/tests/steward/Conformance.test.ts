@@ -47,8 +47,6 @@ describeSuite('the verbs conformance cases', function () {
             const caseText = NodeFileSystem.readFileSync(NodePath.join(caseDirectory, 'case.json'), 'utf8');
             const given = objectNode(parseJson(caseText), 'case.json');
             const expected = valueOf(objectNode(parseJson(NodeFileSystem.readFileSync(NodePath.join(caseDirectory, 'expected.json'), 'utf8')), 'expected.json'));
-            const project = buildProject(objectNode(memberOf(given, 'project'), 'project'), caseText);
-            const argumentsGiven = texts(memberOf(given, 'arguments'));
             const variables = new Map<string, string>();
             const variablesNode = memberOf(given, 'variables');
             if(variablesNode?.kind === 'Object') {
@@ -57,6 +55,8 @@ describeSuite('the verbs conformance cases', function () {
                 }
             }
 
+            const project = buildProject(objectNode(memberOf(given, 'project'), 'project'), caseText, variables);
+            const argumentsGiven = texts(memberOf(given, 'arguments'));
             const workingDirectory = NodeFileSystem.mkdtempSync(NodePath.join(scratch, 'case-'));
             const filesNode = memberOf(given, 'files');
             if(filesNode?.kind === 'Object') {
@@ -102,8 +102,9 @@ describeSuite('the verbs conformance cases', function () {
 // The verbs a script may hold, as a person types them.
 const verbWords = new Set(['verify', 'measure', 'release', 'generate']);
 
-// Builds the Project a case's script declares, each step doing its actions in order.
-function buildProject(script: JsonObject, caseText: string): Project {
+// Builds the Project a case's script declares, each step doing its actions in order. variables are the ones the
+// steward is handed, which a SetVariable action sets as a step setting a process variable would.
+function buildProject(script: JsonObject, caseText: string, variables: Map<string, string>): Project {
     const toolchains = new Map<string, string>();
     const toolchainsNode = memberOf(script, 'toolchains');
     if(toolchainsNode?.kind === 'Object') {
@@ -153,7 +154,7 @@ function buildProject(script: JsonObject, caseText: string): Project {
         const stepsNode = memberOf(scripted, 'steps');
         if(stepsNode?.kind === 'Array') {
             for(const item of stepsNode.items) {
-                steps.push(buildStep(objectNode(item, 'a step'), caseText));
+                steps.push(buildStep(objectNode(item, 'a step'), caseText, variables));
             }
         }
         verbs.set(entry.key, {
@@ -183,7 +184,7 @@ function buildProject(script: JsonObject, caseText: string): Project {
 // One action a scripted step does, answering a verdict, or throwing to end the step with it.
 type StepAction = (context: Context) => Promise<StepVerdict | undefined>;
 
-function buildStep(scripted: JsonObject, caseText: string): Step {
+function buildStep(scripted: JsonObject, caseText: string, variables: Map<string, string>): Step {
     const actions: StepAction[] = [];
     const does = memberOf(scripted, 'does');
     if(does?.kind === 'Array') {
@@ -193,7 +194,7 @@ function buildStep(scripted: JsonObject, caseText: string): Step {
             if(action.members.length !== 1 || only === undefined) {
                 throw new Error('action ' + String(index + 1) + ' names ' + String(action.members.length) + ' actions, and an action is an object of one key');
             }
-            actions.push(buildAction(only.key, objectNode(only.value, only.key), caseText));
+            actions.push(buildAction(only.key, objectNode(only.value, only.key), caseText, variables));
         }
     }
     const description = memberOf(scripted, 'description');
@@ -213,6 +214,9 @@ function buildStep(scripted: JsonObject, caseText: string): Step {
 
 // The fields each action takes, so a misspelled field fails the case rather than reading as absent.
 const actionFields: ReadonlyMap<string, ReadonlyArray<string>> = new Map<string, ReadonlyArray<string>>([
+    ['SetVariable', ['name', 'value']],
+    ['ExpectReplay', ['value']],
+    ['ExpectBase', ['value']],
     ['Pass', []],
     ['Fail', ['message']],
     ['Failure', ['where', 'test', 'file', 'line', 'message', 'lines', 'rerun']],
@@ -234,8 +238,8 @@ const actionFields: ReadonlyMap<string, ReadonlyArray<string>> = new Map<string,
     ['ExpectBaseline', ['value']],
 ]);
 
-// Maps one action of the closed set onto what a step is handed.
-function buildAction(name: string, fields: JsonObject, caseText: string): StepAction {
+// Maps one action of the closed set onto what a step is handed. variables are the steward's, which SetVariable sets.
+function buildAction(name: string, fields: JsonObject, caseText: string, variables: Map<string, string>): StepAction {
     const allowed = actionFields.get(name);
     if(allowed === undefined) {
         throw new Error('no action is named ' + name);
@@ -246,6 +250,30 @@ function buildAction(name: string, fields: JsonObject, caseText: string): StepAc
         }
     }
     switch(name) {
+        case 'SetVariable':
+            // Steps run one after another, each finished before the next begins, so a later step's read of the map
+            // follows this write.
+            return async function () {
+                variables.set(text(fields, 'name'), text(fields, 'value'));
+                return undefined;
+            };
+        case 'ExpectReplay':
+            return async function (context) {
+                if(context.inputs.replay !== text(fields, 'value')) {
+                    throw new Error('the step was handed the replay ' + context.inputs.replay + ', and expected ' + text(fields, 'value'));
+                }
+                return undefined;
+            };
+        case 'ExpectBase': {
+            const value = memberOf(fields, 'value');
+            const expected = value?.kind === 'String' ? value.value : undefined;
+            return async function (context) {
+                if(context.inputs.base !== expected) {
+                    throw new Error('the step was handed the base ' + (context.inputs.base ?? 'none') + ', and expected ' + (expected ?? 'none'));
+                }
+                return undefined;
+            };
+        }
         case 'Pass':
             return async () => undefined;
         case 'Fail':

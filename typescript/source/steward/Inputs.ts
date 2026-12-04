@@ -12,25 +12,48 @@ import { isLowercaseHex } from '../record/Shape.ts';
 // when none is given.
 export type Event = 'Land' | 'Fill' | 'Push' | 'Ask';
 
+// Whether a step may replay a verdict that was kept, as a runner says it in STEWARD_REPLAY. Kept lets a step replay
+// what a landed or base run kept, and is the replay when none is given. None reads nothing kept: no verdict is
+// replayed, STEWARD_CACHE is not read, and every unit runs; writes still follow the event's rule, so a Push refreshes
+// the kept cache from a cold run.
+export type Replay = 'Kept' | 'None';
+
 export const VariableEvent = 'STEWARD_EVENT';
 export const VariableCandidate = 'STEWARD_CANDIDATE';
+export const VariableBase = 'STEWARD_BASE';
 export const VariableHistory = 'STEWARD_HISTORY';
 export const VariableTask = 'STEWARD_TASK';
 export const VariableBaseline = 'STEWARD_BASELINE';
 export const VariableCache = 'STEWARD_CACHE';
+export const VariableReplay = 'STEWARD_REPLAY';
 
 // The runner's variables in the order Verbs.md lists them, the order a declaration names them in. Run reads every
 // one, so each is in every declaration's inputs.
-export const StewardVariables: ReadonlyArray<string> = [VariableEvent, VariableCandidate, VariableHistory, VariableTask, VariableBaseline, VariableCache];
+export const StewardVariables: ReadonlyArray<string> = [
+    VariableEvent,
+    VariableCandidate,
+    VariableBase,
+    VariableHistory,
+    VariableTask,
+    VariableBaseline,
+    VariableCache,
+    VariableReplay,
+];
 
 const events: ReadonlyArray<Event> = ['Land', 'Fill', 'Push', 'Ask'];
+const replays: ReadonlyArray<Replay> = ['Kept', 'None'];
 
-// What the runner handed the steward, each read strictly by its grammar. A variable that isn't set is absent here,
-// never a default, except event, whose absence means Ask.
+// What the runner handed the steward, each read strictly by its grammar, once, as the run begins: nothing a step does
+// later moves them. A variable that isn't set is absent here, never a default, except event, whose absence means Ask,
+// and replay, whose absence means Kept.
 export interface Inputs {
     readonly event: Event;
     // The full commit to judge when it isn't the checkout's own HEAD, 40 lowercase hex digits.
     readonly candidate?: string;
+    // The full commit the candidate is judged against, the base's tip the runner laid it onto, 40 lowercase hex
+    // digits. Absent when the runner handed none, and a step that needs one refuses, naming STEWARD_BASE, rather than
+    // guess one such as HEAD^.
+    readonly base?: string;
     // A directory holding a git repository with the candidate's history, to read only.
     readonly history?: string;
     // The task the change finishes, for a landing's message.
@@ -39,14 +62,16 @@ export interface Inputs {
     // handed none, or handed it empty to say there is none: a step says so rather than comparing with nothing.
     readonly baseline?: string;
     // A directory the steward may keep across runs on this machine. On Land and Ask it may be a copy that dies with
-    // the run, so nothing written there is expected to be there next time.
+    // the run, so nothing written there is expected to be there next time. Under replay None a step reads nothing
+    // from it, and still writes it as the event's rule says.
     readonly cache?: string;
+    readonly replay: Replay;
 }
 
 // Every STEWARD_ variable read by its grammar. A variable set but unreadable is refused, naming it, and never read
 // as unset: the inputs, or the reason they can't be read.
 export function readInputs(variables: ReadonlyMap<string, string>, workingDirectory: string): { readonly inputs: Inputs; readonly problem: undefined } | { readonly inputs: Inputs; readonly problem: string } {
-    const none: Inputs = { event: 'Ask' };
+    const none: Inputs = { event: 'Ask', replay: 'Kept' };
     const eventText = variables.get(VariableEvent);
     let event: Event = 'Ask';
     if(eventText !== undefined) {
@@ -59,6 +84,10 @@ export function readInputs(variables: ReadonlyMap<string, string>, workingDirect
     const candidate = variables.get(VariableCandidate);
     if(candidate !== undefined && !isLowercaseHex(candidate, 40)) {
         return { inputs: none, problem: VariableCandidate + ' is ' + JSON.stringify(candidate) + ', and a commit is 40 lowercase hex digits' };
+    }
+    const base = variables.get(VariableBase);
+    if(base !== undefined && !isLowercaseHex(base, 40)) {
+        return { inputs: none, problem: VariableBase + ' is ' + JSON.stringify(base) + ', and a commit is 40 lowercase hex digits' };
     }
     const history = variables.get(VariableHistory);
     if(history !== undefined) {
@@ -92,10 +121,21 @@ export function readInputs(variables: ReadonlyMap<string, string>, workingDirect
             return { inputs: none, problem: problem };
         }
     }
+    const replayText = variables.get(VariableReplay);
+    let replay: Replay = 'Kept';
+    if(replayText !== undefined) {
+        const known = replays.find((candidateReplay) => candidateReplay === replayText);
+        if(known === undefined) {
+            return { inputs: none, problem: VariableReplay + ' is ' + JSON.stringify(replayText) + ', and a replay is Kept or None' };
+        }
+        replay = known;
+    }
     return {
         inputs: {
             event: event,
+            replay: replay,
             ...(candidate !== undefined ? { candidate: candidate } : {}),
+            ...(base !== undefined ? { base: base } : {}),
             ...(history !== undefined ? { history: history } : {}),
             ...(task !== undefined ? { task: task } : {}),
             ...(baseline !== undefined ? { baseline: baseline } : {}),

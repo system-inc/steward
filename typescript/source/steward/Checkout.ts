@@ -18,13 +18,7 @@ export function readHead(root: string): string | undefined {
     if(gitDirectory === undefined) {
         return undefined;
     }
-    // A linked worktree keeps its own HEAD and shares the repository's references, named by its commondir.
-    let commonDirectory = gitDirectory;
-    const commonText = readText(NodePath.join(gitDirectory, 'commondir'));
-    if(commonText !== undefined) {
-        const named = commonText.trim();
-        commonDirectory = NodePath.isAbsolute(named) ? named : NodePath.join(gitDirectory, named);
-    }
+    const commonDirectory = commonDirectoryOf(gitDirectory);
     const headText = readText(NodePath.join(gitDirectory, 'HEAD'));
     if(headText === undefined) {
         return undefined;
@@ -47,9 +41,20 @@ export function readHead(root: string): string | undefined {
     return undefined;
 }
 
+// The directory holding the repository's shared references and objects: the git directory itself, or for a linked
+// worktree, which keeps its own HEAD and shares the rest, the one its commondir names.
+export function commonDirectoryOf(gitDirectory: string): string {
+    const text = readText(NodePath.join(gitDirectory, 'commondir'));
+    if(text === undefined) {
+        return gitDirectory;
+    }
+    const named = text.trim();
+    return NodePath.isAbsolute(named) ? named : NodePath.join(gitDirectory, named);
+}
+
 // The git directory of the checkout at root: its .git directory, or the directory a .git file names, as a linked
 // worktree or a submodule has.
-function gitDirectoryOf(root: string): string | undefined {
+export function gitDirectoryOf(root: string): string | undefined {
     const dotGit = NodePath.join(root, '.git');
     let information: NodeFileSystem.Stats;
     try {
