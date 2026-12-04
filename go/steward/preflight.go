@@ -30,8 +30,10 @@ const (
 // NotHeldByBase is a Preflight step, named name, that fails a candidate the base already holds, so a change that
 // lands nothing stops before anything judges it. The base holds the candidate when the candidate is the base or one
 // of its ancestors, or when the candidate's tree is the base's: landing it would change no file, every change it
-// makes being on the base already by another road, as a merge of a branch the base has already taken is. It needs
-// STEWARD_BASE and refuses without it, naming it.
+// makes being on the base already by another road, as a merge of a branch the base has already taken is. Whether the
+// candidate is an ancestor is answered exactly, whatever the commits' clocks say: with no walk on a Land, whose
+// candidate has the base as a parent; by a walk in time order where that walk proves it; and otherwise by reading the
+// base's whole history, which the step's output says. It needs STEWARD_BASE and refuses without it, naming it.
 func NotHeldByBase(name string) Step {
 	return Step{Name: name, Phase: record.PhasePreflight, Description: notHeldDescription, Run: checkNotHeldByBase}
 }
@@ -65,7 +67,10 @@ type SubjectRule func(commit BroughtCommit) string
 // SubjectsFit is a Preflight step, named name, that holds every commit the candidate brings to the project's own
 // rule, and fails naming each commit that breaks it, with its subject and the rule's reason, so one run says
 // everything to fix. The commits the candidate brings are those reachable from it and not from the base, the
-// candidate itself among them. It needs STEWARD_BASE and refuses without it, naming it.
+// candidate itself among them. The answer doesn't depend on the commits' clocks: they are found by a walk in time
+// order, which reads as far as what the candidate brings, and a refusal is confirmed by reading the base's whole
+// history, which the step's output says, so only a run about to fail pays for it. It needs STEWARD_BASE and refuses
+// without it, naming it.
 func SubjectsFit(name string, rule SubjectRule) Step {
 	return Step{Name: name, Phase: record.PhasePreflight, Description: subjectsDescription, Run: func(stepContext *Context) error {
 		return checkSubjectsFit(stepContext, rule)
@@ -147,11 +152,11 @@ func checkNotHeldByBase(stepContext *Context) error {
 	if slices.Contains(candidateCommit.parents, base) {
 		return nil
 	}
-	reached := false
-	failure = history.walk(base, nil, func(name string, _ commitObject) bool {
-		reached = name == judged.candidate
-		return !reached
-	})
+	reached, wholeHistory, failure := history.holds(base, judged.candidate)
+	if wholeHistory {
+		fmt.Fprintf(stepContext.StandardOutput, "%s: the walk in time order can't prove whether the base %s holds the candidate %s, which forked from its line, so the base's whole history was read\n",
+			stepContext.step.Name, base, judged.candidate)
+	}
 	if failure != nil {
 		return judged.unreadable(failure)
 	}
@@ -241,14 +246,36 @@ func checkSubjectsFit(stepContext *Context, rule SubjectRule) error {
 	if failure != nil {
 		return failure
 	}
-	brought, failure := broughtCommits(judged.gitDirectory, judged.candidate, base)
+	history, failure := readHistory(judged.gitDirectory)
+	if failure != nil {
+		return judged.unreadable(failure)
+	}
+	brought, failure := broughtCommits(history, judged.candidate, base)
+	if failure != nil {
+		return judged.unreadable(failure)
+	}
+	refused := map[string]string{}
+	for _, commit := range brought {
+		if why := rule(commit); why != "" {
+			refused[commit.Name] = why
+		}
+	}
+	if len(refused) == 0 {
+		return nil
+	}
+	// The walk in time order names every commit the candidate brings, so when all of them fit, so do those the
+	// candidate truly brings. It can also name one the base holds, so a refusal is confirmed by the whole history's
+	// walk before the step fails.
+	fmt.Fprintf(stepContext.StandardOutput, "%s: the rule refuses %d of the commits the walk in time order found the candidate %s bringing, so the base %s's whole history was read to confirm the candidate brings them\n",
+		stepContext.step.Name, len(refused), judged.candidate, base)
+	exact, failure := history.exactBrought(judged.candidate, base)
 	if failure != nil {
 		return judged.unreadable(failure)
 	}
 	broken := false
-	for _, commit := range brought {
-		why := rule(commit)
-		if why == "" {
+	for _, commit := range exact {
+		why, isRefused := refused[commit.Name]
+		if !isRefused {
 			continue
 		}
 		broken = true
@@ -263,31 +290,16 @@ func checkSubjectsFit(stepContext *Context, rule SubjectRule) error {
 	return nil
 }
 
-// broughtCommits are the commits reachable from candidate and not from base, in the order a walk from the candidate
-// meets them, the candidate first. The base's whole history is read first, so a commit of the branch that the base
-// already took by another road is known to be the base's.
-func broughtCommits(gitDirectory string, candidate string, base string) ([]BroughtCommit, error) {
-	history, failure := readHistory(gitDirectory)
+// broughtCommits are the commits the walk in time order finds reachable from candidate and not from base: the
+// candidate first, then the others in the order the walk meets them, the newest committer time first. It reads as far
+// as what the candidate brings and where it forked, not the base's whole history. It holds every commit the candidate
+// brings, and with a clock gone wrong it can hold one the base holds too, which history.exactBrought tells apart.
+func broughtCommits(history history, candidate string, base string) ([]BroughtCommit, error) {
+	painted, failure := history.paint(candidate, base)
 	if failure != nil {
 		return nil, failure
 	}
-	reachedFromBase := map[string]bool{}
-	failure = history.walk(base, nil, func(name string, _ commitObject) bool {
-		reachedFromBase[name] = true
-		return true
-	})
-	if failure != nil {
-		return nil, failure
-	}
-	brought := []BroughtCommit{}
-	failure = history.walk(candidate, reachedFromBase, func(name string, commit commitObject) bool {
-		brought = append(brought, BroughtCommit{Name: name, Parents: commit.parents, Subject: subjectOf(commit.message), Message: commit.message})
-		return true
-	})
-	if failure != nil {
-		return nil, failure
-	}
-	return brought, nil
+	return painted.brought, nil
 }
 
 // subjectOf is a message's subject as git log's %s prints it: blank lines before it skipped, then the lines of its
@@ -334,43 +346,4 @@ func readHistory(gitDirectory string) (history, error) {
 		read.shallow[commit] = true
 	}
 	return read, nil
-}
-
-// walk reads every commit reachable from start that stop doesn't hold, start included, each once, breadth first,
-// parents in order, and hands each to visit until visit answers false. A commit in stop is neither read nor walked
-// past, and a shallow history's edge is walked to and not past. Any commit it can't read whole, a parent a history
-// that isn't shallow there doesn't hold included, ends the walk with an error, never a shorter walk.
-//
-// It is bounded by what it reads, never by a depth: a walk costs one object read for each commit it reaches, each a
-// search of the pack indexes and an inflate, and holds each commit's name. On a long history that is every commit the
-// history holds, a hundred thousand reads for a hundred thousand commits; a shallow history laid for one landing
-// holds only what it was laid with.
-func (read history) walk(start string, stop map[string]bool, visit func(name string, commit commitObject) bool) error {
-	if stop[start] {
-		return nil
-	}
-	seen := map[string]bool{start: true}
-	queue := []string{start}
-	for len(queue) > 0 {
-		name := queue[0]
-		queue = queue[1:]
-		commit, failure := read.store.readCommit(name)
-		if failure != nil {
-			return failure
-		}
-		if !visit(name, commit) {
-			return nil
-		}
-		if read.shallow[name] {
-			continue
-		}
-		for _, parent := range commit.parents {
-			if seen[parent] || stop[parent] {
-				continue
-			}
-			seen[parent] = true
-			queue = append(queue, parent)
-		}
-	}
-	return nil
 }
