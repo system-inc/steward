@@ -1,0 +1,102 @@
+{
+    "numTotalTestSuites": 5,
+    "numPassedTestSuites": 3,
+    "numFailedTestSuites": 1,
+    "numTotalTests": 2,
+    "numPassedTests": 0,
+    "numFailedTests": 1,
+    "numPendingTests": 1,
+    "success": false,
+    "testResults": [
+        {
+            "assertionResults": [
+                {
+                    "ancestorTitles": [],
+                    "fullName": "fails here",
+                    "status": "failed",
+                    "title": "fails here",
+                    "duration": 4.36,
+                    "failureMessages": [
+                        "AssertionError: expected 1 to be 2 // Object.is equality\n    at {root}/tests/bad.test.ts:2:38\n    at file://{root}/node_modules/runner/chunk.js:302:11"
+                    ],
+                    "location": {
+                        "line": 2,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                },
+                {
+                    "ancestorTitles": [],
+                    "fullName": "passes",
+                    "status": "pending",
+                    "title": "passes",
+                    "failureMessages": [],
+                    "location": {
+                        "line": 3,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                }
+            ],
+            "startTime": 1796386607044,
+            "endTime": 1796386607049.1155,
+            "status": "failed",
+            "message": "",
+            "name": "{root}/tests/bad.test.ts"
+        },
+        {
+            "assertionResults": [],
+            "startTime": 1796386606814,
+            "endTime": 1796386606814,
+            "status": "passed",
+            "message": "",
+            "name": "{root}/tests/broken.test.ts"
+        },
+        {
+            "assertionResults": [],
+            "startTime": 1796386606814,
+            "endTime": 1796386606814,
+            "status": "passed",
+            "message": "",
+            "name": "{root}/tests/good.test.ts"
+        },
+        {
+            "assertionResults": [
+                {
+                    "ancestorTitles": [],
+                    "fullName": "ran before the red",
+                    "status": "passed",
+                    "title": "ran before the red",
+                    "duration": 1.5,
+                    "failureMessages": [],
+                    "location": {
+                        "line": 2,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                },
+                {
+                    "ancestorTitles": [],
+                    "fullName": "stopped by the red",
+                    "status": "pending",
+                    "title": "stopped by the red",
+                    "failureMessages": [],
+                    "location": {
+                        "line": 3,
+                        "column": 1
+                    },
+                    "meta": {},
+                    "tags": []
+                }
+            ],
+            "startTime": 1796386607044,
+            "endTime": 1796386607046,
+            "status": "passed",
+            "message": "",
+            "name": "{root}/tests/interrupted.test.ts"
+        }
+    ]
+}

@@ -31,7 +31,8 @@ A project imports the library by version, a module or a package, and keeps only 
 This repository is judged by a steward of its own, in command/steward/, built on the Go library from the checkout it judges rather than from a published version. From the repository's root:
 
 ```
-go run ./command/steward verify      gofmt and no dashes, then go vet, the fixtures' drift and the names rule, then the race tests
+go run ./command/steward verify      gofmt, no dashes and the node version, then the TypeScript package's dependencies, then
+                                     go vet, tsc, the fixtures' drift and the names rule, then the race tests and vitest
 go run ./command/steward generate    write the conformance fixtures again, remove any no case writes, and fail on any change
 go run ./command/steward explain     what it checks and needs, or a record it wrote, in plain words
 ```
