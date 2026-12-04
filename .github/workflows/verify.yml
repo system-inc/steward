@@ -1,0 +1,57 @@
+# Steward judges itself on every pull request and on main, so two changes that each pass alone and break each other
+# together are caught before or as they land, not found by hand afterwards.
+name: verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request or to main judges a newer tree, so the run it replaces has nothing left to say.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  steward-verify:
+    name: steward-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # On a pull request, GitHub's merge commit of the branch onto main is checked out, so what is judged is the tree
+      # that would land, not the branch alone.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+
+      # The versions are command/steward/main.go's goVersion and nodeVersion, which the Toolchain step holds the
+      # machine to; a different one here fails that step by name.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.4
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+      # The Packages step lays typescript/'s dependencies with pnpm from its lockfile.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.24.0
+
+      - name: steward verify
+        env:
+          # The go set up above judges, never one go downloads for itself.
+          GOTOOLCHAIN: local
+        run: go run ./command/steward verify --record steward-record.jsonl
+
+      # The record is kept whether verify passed or not, since a red run's record is the one a person reads.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: steward-record
+          path: steward-record.jsonl
+          if-no-files-found: warn
