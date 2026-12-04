@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // deltaChainDeepest bounds how many deltas a read follows to reach an object's whole content. Git writes no
@@ -86,10 +87,14 @@ func readFirstParent(gitDirectory string, commit string) (*string, error) {
 	return new(read.parents[0]), nil
 }
 
-// commitObject is what a commit's content says: its tree, its parents in order, and its message.
+// commitObject is what a commit's content says: its tree, its parents in order, when it was committed, and its
+// message.
 type commitObject struct {
 	tree    string
 	parents []string
+	// committed is the committer's time in seconds since 1970, nil when the commit holds no committer line whose
+	// time reads.
+	committed *int64
 	// message is everything after the blank line that ends the headers, as git keeps it.
 	message string
 }
@@ -107,8 +112,8 @@ func (store objectStore) readCommit(name string) (commitObject, error) {
 }
 
 // parseCommit reads a commit's content: its tree on the first line, then its parents, one a line, before any other
-// header, as git reads them, then the message after the first blank line. A header of a signature continues on
-// lines that start with a space, so no header holds a blank line and the first one ends them.
+// header, as git reads them, the committer's time, then the message after the first blank line. A header of a
+// signature continues on lines that start with a space, so no header holds a blank line and the first one ends them.
 func parseCommit(name string, content []byte) (commitObject, error) {
 	header, message, _ := bytes.Cut(content, []byte("\n\n"))
 	lines := strings.Split(string(header), "\n")
@@ -127,7 +132,31 @@ func parseCommit(name string, content []byte) (commitObject, error) {
 		}
 		read.parents = append(read.parents, parent)
 	}
+	for _, line := range lines[1:] {
+		if committer, isCommitter := strings.CutPrefix(line, "committer "); isCommitter {
+			read.committed = committedTime(committer)
+			break
+		}
+	}
 	return read, nil
+}
+
+// committedTime reads the time of a committer line, `Name <email> seconds zone`, from after the last `>`, as git's
+// parse_commit_date reads it, so a name or an email holding odd characters doesn't move it. Nil when it doesn't read.
+func committedTime(committer string) *int64 {
+	email := strings.LastIndexByte(committer, '>')
+	if email < 0 {
+		return nil
+	}
+	fields := strings.Fields(committer[email+1:])
+	if len(fields) == 0 {
+		return nil
+	}
+	seconds, failure := strconv.ParseInt(fields[0], 10, 64)
+	if failure != nil {
+		return nil
+	}
+	return &seconds
 }
 
 // gitTreeEntry is one entry of a tree: its mode as git writes it, its name, and the object it names.
@@ -215,6 +244,8 @@ func (store objectStore) entryAt(tree string, path string) (entry gitTreeEntry, 
 type objectStore struct {
 	// directory is the objects directory: a linked worktree's is its repository's, which commondir names.
 	directory string
+	// reads, when set, counts each object read, so a test can hold a walk to what it reads.
+	reads *atomic.Int64
 }
 
 func newObjectStore(gitDirectory string) objectStore {
@@ -244,6 +275,9 @@ type storedEntry struct {
 func (store objectStore) read(name string) (objectKind, []byte, error) {
 	if !isLowercaseHex(name, 40) {
 		return "", nil, fmt.Errorf("%q isn't an object's name, 40 lowercase hex digits", name)
+	}
+	if store.reads != nil {
+		store.reads.Add(1)
 	}
 	deltas := [][]byte{}
 	place := objectPlace{name: name}

@@ -18,6 +18,7 @@ type firstParentRun struct {
 	exit     int
 	objects  []string
 	failures []string
+	stdout   string
 	stderr   string
 }
 
