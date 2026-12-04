@@ -11,36 +11,6 @@ import (
 	"strings"
 )
 
-// goModules are the directories holding a go.mod, relative to the project's root with forward slashes, in
-// lexical order. They are found rather than listed, so a module added later is judged without anyone
-// remembering to name it here.
-func goModules(root string) ([]string, error) {
-	var modules []string
-	failure := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkFailure error) error {
-		if walkFailure != nil {
-			return walkFailure
-		}
-		if entry.IsDir() && entry.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		if !entry.IsDir() && entry.Name() == "go.mod" {
-			relative, relativeFailure := filepath.Rel(root, filepath.Dir(path))
-			if relativeFailure != nil {
-				return relativeFailure
-			}
-			modules = append(modules, filepath.ToSlash(relative))
-		}
-		return nil
-	})
-	if failure != nil {
-		return nil, fmt.Errorf("the project's modules couldn't be listed: %v", failure)
-	}
-	if len(modules) == 0 {
-		return nil, errors.New("no go.mod was found under the project's root, so there is nothing to judge")
-	}
-	return modules, nil
-}
-
 // projectFiles are every regular file under the project's root but git's own, relative to the root with
 // forward slashes, in lexical order. The working tree is read rather than git's index, so a file not yet
 // added is judged before it can be committed.
