@@ -88,8 +88,12 @@ func (stepContext *Context) end() (failed bool) {
 }
 
 // Unit records one unit of the step's work finished: a package's tests, a target's build. Its Step is
-// filled in with this step's name.
+// filled in with this step's name. A Replayed unit is refused when STEWARD_REPLAY is None, since that run reads
+// nothing kept and every unit runs.
 func (stepContext *Context) Unit(unit record.UnitEnded) error {
+	if unit.Outcome == record.StepReplayed && stepContext.Inputs.Replay == ReplayNone {
+		return fmt.Errorf("steward: the unit %q says it was replayed, and %s is None, so every unit runs", unit.Name, VariableReplay)
+	}
 	unit.Step = stepContext.step.Name
 	return stepContext.write(unit)
 }
@@ -105,8 +109,26 @@ func (stepContext *Context) Finding(finding record.Finding) error {
 	return stepContext.write(finding)
 }
 
-// Failure records why the step failed. Its Step is filled in. A step that records a Failure ends Failed
-// even when it returns nil, since a record that says why a step failed is never read as a pass.
+// ErrStepFailed is what Fail answers once the step's Failure is recorded. A step that returns it ends Failed
+// with that Failure alone, since the Failure already says why.
+var ErrStepFailed = errors.New("steward: the step recorded why it failed")
+
+// Fail records why the step failed, as Failure does, and answers ErrStepFailed for the step to return. It is
+// the way to fail a step: a helper that fails through it hands its caller an error, so the caller stops there
+// instead of going on to publish or land what the failed check was guarding. Once the step has ended it
+// answers ErrStepEnded.
+func (stepContext *Context) Fail(failure record.Failure) error {
+	if written := stepContext.Failure(failure); written != nil {
+		return written
+	}
+	return ErrStepFailed
+}
+
+// Failure records why the step failed and answers nil, so a step that names each of several failures, such
+// as every failing test, records them all before it returns. Its Step is filled in. A step that records a
+// Failure ends Failed even when it returns nil, since a record that says why a step failed is never read as
+// a pass. A step that fails once, or a helper that fails for its caller, uses Fail instead, whose answer
+// stops the caller.
 func (stepContext *Context) Failure(failure record.Failure) error {
 	failure.Step = stepContext.step.Name
 	if written := stepContext.write(failure); written != nil {

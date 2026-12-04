@@ -52,7 +52,12 @@ func runTests(stepContext *steward.Context) error {
 	// go test writes its events on standard output, taken whole here to be parsed, however long; what it says
 	// outside them goes to standard error, which the result keeps.
 	var events bytes.Buffer
-	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"test", "-race", "-json", "./..."}, Directory: testedModule, StandardOutput: &events})
+	arguments := []string{"test", "-race", "-json"}
+	// Go's test cache is a kept verdict, and a run whose STEWARD_REPLAY is None reads nothing kept.
+	if stepContext.Inputs.Replay == steward.ReplayNone {
+		arguments = append(arguments, "-count=1")
+	}
+	result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: append(arguments, "./..."), Directory: testedModule, StandardOutput: &events})
 	if failure != nil {
 		return failure
 	}
@@ -150,7 +155,7 @@ func runTests(stepContext *steward.Context) error {
 	}
 	// go test failed and named nothing that did, so its own words are all there is.
 	if result.Failed() && !recorded {
-		return stepContext.Failure(record.Failure{
+		return stepContext.Fail(record.Failure{
 			Message: "go test failed without naming a package or a test that did",
 			Lines:   result.Lines(),
 			Rerun:   new(shellCommand("go", "-C", testedModule, "test", "-race", "./...")),

@@ -237,11 +237,9 @@ func (run *verbRun) execute() record.Outcome {
 // runSteps runs the verb's steps in phase order, failing fast: once a step fails, refuses, is held or
 // times out, every later step is recorded Skipped, standing alone.
 func (run *verbRun) runSteps() record.Outcome {
-	steps := slices.Clone(run.held.Steps)
-	// A stable sort keeps the project's own order within a phase.
-	slices.SortStableFunc(steps, func(first Step, second Step) int {
-		return phaseIndex(first.Phase) - phaseIndex(second.Phase)
-	})
+	// The FirstParent step exists only on Land with a base: on any other run there is no merge to hold the
+	// candidate to.
+	steps := orderedSteps(run.held, run.inputs.Event == EventLand && run.inputs.Base != nil)
 	verbContext, cancel := context.WithCancel(context.Background())
 	if run.held.Deadline > 0 {
 		verbContext, cancel = context.WithTimeout(context.Background(), run.held.Deadline)
@@ -382,6 +380,12 @@ func (run *verbRun) runStep(verbContext context.Context, step Step) record.Outco
 	case failure == nil:
 		run.endStep(step, record.StepPassed, seconds, "")
 		return record.OutcomePassed
+	case errors.Is(failure, errorReplayed) && run.inputs.Replay == ReplayNone:
+		// A run that reads nothing kept has no verdict to replay, so a step that says it replayed one judged
+		// nothing this run can trust, and fails closed.
+		run.writeFailure(step, fmt.Sprintf("the step says its verdict was replayed, and %s is None, so nothing kept may be replayed", VariableReplay))
+		run.endStep(step, record.StepFailed, seconds, "")
+		return record.OutcomeFailed
 	case errors.Is(failure, errorReplayed):
 		run.endStep(step, record.StepReplayed, seconds, "")
 		return record.OutcomePassed

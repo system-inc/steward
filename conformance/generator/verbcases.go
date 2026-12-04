@@ -5,15 +5,21 @@ import (
 	"strings"
 )
 
-// exampleTree is a tree a landing names, and exampleCandidate a commit a runner hands as its candidate.
+// exampleTree is a tree a landing names, exampleCandidate a commit a runner hands as its candidate, and exampleBase
+// one it hands as the base the candidate was laid onto.
 const (
 	exampleTree      = "89abcdef0123456789abcdef0123456789abcdef"
 	exampleCandidate = "0123456789abcdef0123456789abcdef01234567"
+	exampleBase      = "fedcba9876543210fedcba9876543210fedcba98"
 )
 
 // stewardInputs are the runner's variables in the order contract/Verbs.md's Inputs table lists them, the order a
 // declaration names them in before the project's own.
-const stewardInputs = `"STEWARD_EVENT","STEWARD_CANDIDATE","STEWARD_HISTORY","STEWARD_TASK","STEWARD_BASELINE","STEWARD_CACHE"`
+const stewardInputs = `"STEWARD_EVENT","STEWARD_CANDIDATE","STEWARD_BASE","STEWARD_HISTORY","STEWARD_TASK","STEWARD_BASELINE","STEWARD_CACHE","STEWARD_REPLAY"`
+
+// firstParentDeclared is the steward's own FirstParent step as a declaration names it, first in Preflight of every
+// verb that runs steps, in words the implementation chooses.
+const firstParentDeclared = `{"name":"FirstParent","phase":"Preflight","description":"` + anyText + `"}`
 
 // singleTestsProject holds verify with one step that passes: what a case that tests the command line runs.
 var singleTestsProject = holding("verify", verbOf(stepOf("Tests", "Test")))
@@ -22,7 +28,7 @@ var singleTestsProject = holding("verify", verbOf(stepOf("Tests", "Test")))
 var singleTestsRecord = []string{beginOf("Verify"), startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed")}
 
 // singleTestsDeclaration is the Declaration explain writes for singleTestsProject.
-const singleTestsDeclaration = `{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Tests","phase":"Test"}]}},"toolchains":{},"inputs":[` + stewardInputs + `],"metrics":[],"events":{}}`
+const singleTestsDeclaration = `{"type":"Declaration","verbs":{"Verify":{"steps":[` + firstParentDeclared + `,{"name":"Tests","phase":"Test"}]}},"toolchains":{},"inputs":[` + stewardInputs + `],"metrics":[],"events":{}}`
 
 // flaggedProject holds verify with flags of its own: a switch and one that takes a value.
 var flaggedProject = holding("verify", scriptedVerb{
@@ -353,6 +359,21 @@ func verbCases() []verbCase {
 		expected: refusedBeforeAnyStep("Measure"),
 	})
 	add(verbCase{
+		name: "RefusesABaseThatIsNotACommit", description: "STEWARD_BASE that isn't 40 lowercase hex digits is refused, never read as unset or as a commit to find, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": "HEAD^"},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesAReplayOutsideItsSet", description: "STEWARD_REPLAY set to a word outside Kept and None is refused, never read as unset, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": "Sometimes"},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
+		name: "RefusesAnEmptyReplay", description: "STEWARD_REPLAY set but empty is outside Kept and None, and is refused, exit 2.",
+		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": ""},
+		expected: refusedBeforeAnyStep("Verify"),
+	})
+	add(verbCase{
 		name: "RefusesAHistoryThatIsAFile", description: "STEWARD_HISTORY naming a file, not a directory, is refused, exit 2.",
 		project: singleTestsProject, arguments: []string{"verify"}, variables: map[string]string{"STEWARD_HISTORY": "history"},
 		files:    map[string]string{"history": "a file, not a repository\n"},
@@ -537,6 +558,90 @@ func verbCases() []verbCase {
 		project: releaseProject, arguments: []string{"release", "--dry-run"}, expected: refusedBeforeAnyStep("Release"),
 	})
 
+	// The base and the replay.
+	add(verbCase{
+		name: "ReadsTheBaseAndTheReplay", description: "STEWARD_BASE and STEWARD_REPLAY, each read by its grammar, reach the step as the runner handed them.",
+		project:   holding("verify", verbOf(stepOf("Tests", "Test", expectingBase(jsonText(exampleBase)), expectingReplay("None")))),
+		arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": exampleBase, "STEWARD_REPLAY": "None"},
+		expected: ranFramed(0, "Passed", singleTestsRecord...),
+	})
+	add(verbCase{
+		name: "ReadsNoBaseAndAKeptReplay", description: "With neither set, the step is handed no base, and the replay Kept.",
+		project:   holding("verify", verbOf(stepOf("Tests", "Test", expectingBase(`null`), expectingReplay("Kept")))),
+		arguments: []string{"verify"},
+		expected:  ranFramed(0, "Passed", singleTestsRecord...),
+	})
+	add(verbCase{
+		name:        "ReadsTheInputsOnce",
+		description: "The inputs are read once, as the run begins: a step that sets their variables later, even to values that wouldn't read, moves nothing a later step is handed.",
+		project: holding("verify", verbOf(
+			stepOf("Toolchain", "Prepare",
+				settingVariable("STEWARD_BASE", "HEAD^"), settingVariable("STEWARD_REPLAY", "Sometimes"), settingVariable("STEWARD_EVENT", "Land")),
+			stepOf("Tests", "Test", expectingBase(jsonText(exampleBase)), expectingReplay("None")),
+		)),
+		arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": exampleBase, "STEWARD_REPLAY": "None"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"), startedOf("Toolchain", "Prepare"), endedOf("Toolchain", "Prepare", "Passed"),
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name:        "ReadsTheInputsOnceWhenUnset",
+		description: "Inputs absent as the run begins stay absent: a step that sets their variables later hands a later step no base and the replay Kept.",
+		project: holding("verify", verbOf(
+			stepOf("Toolchain", "Prepare", settingVariable("STEWARD_BASE", exampleBase), settingVariable("STEWARD_REPLAY", "None")),
+			stepOf("Tests", "Test", expectingBase(`null`), expectingReplay("Kept")),
+		)),
+		arguments: []string{"verify"},
+		expected: ranFramed(0, "Passed",
+			beginOf("Verify"), startedOf("Toolchain", "Prepare"), endedOf("Toolchain", "Prepare", "Passed"),
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed"),
+		),
+	})
+	add(verbCase{
+		name:        "FailsAReplayWhenNothingKeptIsRead",
+		description: "With STEWARD_REPLAY None nothing kept is read, so a step that says its verdict was replayed fails with a Failure, exit 1.",
+		project:     holding("verify", verbOf(stepOf("Tests", "Test", replaying()))),
+		arguments:   []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": "None"},
+		expected: ranFramed(1, "Failed",
+			beginOf("Verify"), startedOf("Tests", "Test"), failureOf("Tests", anyText), endedOf("Tests", "Test", "Failed"), endOf("Failed"),
+		),
+	})
+	add(verbCase{
+		name:        "RefusesALandWhoseCandidateCantBeRead",
+		description: "On Land with STEWARD_BASE set, the steward's own FirstParent step runs first in Preflight, after any Prepare step, and refuses a candidate it can't read from git's own files, never passing it: every later step is Skipped, exit 2.",
+		project: holding("verify", verbOf(
+			stepOf("Tests", "Test"), stepOf("Format", "Preflight"), stepOf("Toolchain", "Prepare"),
+		)),
+		arguments: []string{"verify"},
+		variables: map[string]string{"STEWARD_EVENT": "Land", "STEWARD_BASE": exampleBase, "STEWARD_CANDIDATE": exampleCandidate},
+		files:     map[string]string{"README.md": "a checkout with no history\n"},
+		expected: withFiles(ranFramed(2, "Refused",
+			`{"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"example","commit":"`+exampleCandidate+`"}`,
+			startedOf("Toolchain", "Prepare"), endedOf("Toolchain", "Prepare", "Passed"),
+			startedOf("FirstParent", "Preflight"), endedOf("FirstParent", "Preflight", "Skipped"),
+			endedOf("Format", "Preflight", "Skipped"), endedOf("Tests", "Test", "Skipped"),
+			endOf("Refused"),
+		), map[string]string{"README.md": "a checkout with no history\n"}),
+	})
+	add(verbCase{
+		name:        "RunsNoFirstParentOffLand",
+		description: "FirstParent runs only on Land with a base: on Push with STEWARD_BASE set there is no such step, though the candidate couldn't be read.",
+		project:     singleTestsProject, arguments: []string{"verify"},
+		variables: map[string]string{"STEWARD_EVENT": "Push", "STEWARD_BASE": exampleBase},
+		expected:  ranFramed(0, "Passed", singleTestsRecord...),
+	})
+	add(verbCase{
+		name:        "RunsNoFirstParentWithoutABase",
+		description: "FirstParent runs only on Land with a base: on Land with no STEWARD_BASE there is no such step.",
+		project:     singleTestsProject, arguments: []string{"verify"},
+		variables: map[string]string{"STEWARD_EVENT": "Land", "STEWARD_CANDIDATE": exampleCandidate},
+		expected: ranFramed(0, "Passed",
+			`{"type":"Begin","format":"StewardRecord","version":1,"verb":"Verify","project":"example","commit":"`+exampleCandidate+`"}`,
+			startedOf("Tests", "Test"), endedOf("Tests", "Test", "Passed"), endOf("Passed"),
+		),
+	})
+
 	// Begin's commit.
 	add(verbCase{
 		name: "NamesTheCandidateInBegin", description: "Begin names the commit judged: STEWARD_CANDIDATE when the runner sets it.",
@@ -558,11 +663,11 @@ func verbCases() []verbCase {
 	explainedProject.Events = map[string]map[string]string{"BlockBuilt": {"block": "String", "units": "Number", "vouched": "Boolean"}}
 	add(verbCase{
 		name:        "ExplainsTheDeclaration",
-		description: "explain with no argument records one Declaration right after Begin: each verb held with its steps in the order they run, the toolchains, every input read, the metrics and the events.",
+		description: "explain with no argument records one Declaration right after Begin: each verb held with its steps in the order they run, the steward's own FirstParent first in Preflight, the toolchains, every input read, the metrics and the events.",
 		project:     explainedProject, arguments: []string{"explain"},
 		expected: ranFramed(0, "Passed",
 			beginOf("Explain"),
-			`{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Format","phase":"Preflight"},{"name":"Compile","phase":"Build"},{"name":"Tests","phase":"Test"},{"name":"Speed","phase":"Measure"}]},"Measure":{"steps":[{"name":"Quiet","phase":"Preflight"},{"name":"Speed","phase":"Measure"}]}},"toolchains":{"go":"1.27.4"},"inputs":[`+stewardInputs+`,"EXAMPLE_ROOT"],"metrics":[{"name":"warm root","unit":"s","better":"Lower"}],"events":{"BlockBuilt":{"block":"String","units":"Number","vouched":"Boolean"}}}`,
+			`{"type":"Declaration","verbs":{"Verify":{"steps":[`+firstParentDeclared+`,{"name":"Format","phase":"Preflight"},{"name":"Compile","phase":"Build"},{"name":"Tests","phase":"Test"},{"name":"Speed","phase":"Measure"}]},"Measure":{"steps":[`+firstParentDeclared+`,{"name":"Quiet","phase":"Preflight"},{"name":"Speed","phase":"Measure"}]}},"toolchains":{"go":"1.27.4"},"inputs":[`+stewardInputs+`,"EXAMPLE_ROOT"],"metrics":[{"name":"warm root","unit":"s","better":"Lower"}],"events":{"BlockBuilt":{"block":"String","units":"Number","vouched":"Boolean"}}}`,
 			endOf("Passed"),
 		),
 	})
@@ -576,7 +681,7 @@ func verbCases() []verbCase {
 		project:     describedProject, arguments: []string{"explain"},
 		expected: ranFramed(0, "Passed",
 			beginOf("Explain"),
-			`{"type":"Declaration","verbs":{"Verify":{"steps":[{"name":"Format","phase":"Preflight"},{"name":"Tests","phase":"Test","description":"runs every test with the race detector"}]}},"toolchains":{},"inputs":[`+stewardInputs+`],"metrics":[],"events":{}}`,
+			`{"type":"Declaration","verbs":{"Verify":{"steps":[`+firstParentDeclared+`,{"name":"Format","phase":"Preflight"},{"name":"Tests","phase":"Test","description":"runs every test with the race detector"}]}},"toolchains":{},"inputs":[`+stewardInputs+`],"metrics":[],"events":{}}`,
 			endOf("Passed"),
 		),
 	})

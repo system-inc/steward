@@ -78,7 +78,7 @@ func checkFormat(stepContext *steward.Context) error {
 	if len(unformatted) == 0 {
 		return nil
 	}
-	return stepContext.Failure(record.Failure{
+	return stepContext.Fail(record.Failure{
 		Message: "gofmt would lay out " + counted(len(unformatted), "file", "files") + " differently; gofmt -w fixes each",
 		Lines:   unformatted,
 		Rerun:   new(shellCommand(append([]string{"gofmt", "-d"}, unformatted...)...)),
@@ -128,7 +128,7 @@ func checkDashes(stepContext *steward.Context) error {
 	if len(found) == 0 {
 		return nil
 	}
-	return stepContext.Failure(record.Failure{
+	return stepContext.Fail(record.Failure{
 		Message: "found an em-dash or an en-dash on " + counted(len(found), "line", "lines") + " outside the conformance fixtures",
 		Lines:   found,
 		Rerun:   new(dashesRerun),
@@ -215,7 +215,7 @@ func checkFixtures(stepContext *steward.Context) error {
 			return failure
 		}
 	}
-	return stepContext.Failure(record.Failure{
+	return stepContext.Fail(record.Failure{
 		Message: "the conformance fixtures differ from the cases that write them; go run ./command/steward generate writes them again",
 		Lines:   result.Lines(),
 		Rerun:   new(shellCommand("go", "-C", generatorDirectory, "run", ".")),
@@ -258,7 +258,7 @@ func checkNames(stepContext *steward.Context) error {
 	if len(found) == 0 {
 		return nil
 	}
-	return stepContext.Failure(record.Failure{
+	return stepContext.Fail(record.Failure{
 		Message: "found a project that uses this library named on " + counted(len(found), "line", "lines"),
 		Lines:   found,
 		Rerun:   new(shellCommand("grep", "-rniwE", strings.Join(projectWords, "|"), "--exclude-dir=.git", ".")),

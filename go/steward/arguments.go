@@ -224,6 +224,8 @@ func validateProject(project Project) error {
 			switch {
 			case step.Name == "":
 				return fmt.Errorf("the project's %s step %d has no name", known.word, index+1)
+			case step.Name == FirstParentStepName:
+				return fmt.Errorf("the project's %s names a step %s, which is the library's own step's name", known.word, step.Name)
 			case names[step.Name]:
 				return fmt.Errorf("the project's %s names two steps %q, and a record holds each name once", known.word, step.Name)
 			case phaseIndex(step.Phase) < 0:

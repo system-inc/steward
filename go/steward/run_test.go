@@ -168,6 +168,10 @@ func TestRefusals(t *testing.T) {
 		{name: "CandidateInCapitals", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_CANDIDATE": strings.ToUpper(exampleCommit)}, says: "STEWARD_CANDIDATE", record: true},
 		{name: "BaselineNotBase64", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASELINE": "not base64!"}, says: "STEWARD_BASELINE", record: true},
 		{name: "BaselineNotJson", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASELINE": base64.StdEncoding.EncodeToString([]byte("{nope"))}, says: "STEWARD_BASELINE", record: true},
+		{name: "BaseNotACommit", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": "HEAD^"}, says: "STEWARD_BASE", record: true},
+		{name: "BaseEmpty", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASE": ""}, says: "STEWARD_BASE", record: true},
+		{name: "ReplayOutsideItsSet", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": "Sometimes"}, says: "STEWARD_REPLAY", record: true},
+		{name: "ReplayEmpty", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": ""}, says: "STEWARD_REPLAY", record: true},
 		{name: "CacheMissing", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_CACHE": "kept"}, says: "STEWARD_CACHE", record: true},
 		{name: "TaskEmpty", arguments: []string{"verify"}, variables: map[string]string{"STEWARD_TASK": ""}, says: "STEWARD_TASK", record: true},
 		{
@@ -221,6 +225,7 @@ func TestProjectRefusedForItsDeclaration(t *testing.T) {
 	}{
 		{name: "StepNamedTwice", project: verifyProject(step(kept, "Tests", record.PhaseTest, nil), step(kept, "Tests", record.PhaseBuild, nil)), says: `two steps "Tests"`},
 		{name: "PhaseUnknown", project: verifyProject(step(kept, "Tests", record.Phase("Lint"), nil)), says: `the phase "Lint"`},
+		{name: "StepNamedAsTheLibrarys", project: verifyProject(step(kept, "FirstParent", record.PhasePreflight, nil)), says: "the library's own step's name"},
 		{name: "StepWithoutRun", project: verifyProject(steward.Step{Name: "Tests", Phase: record.PhaseTest}), says: "nothing to run"},
 		{name: "FlagTakenByEveryVerb", project: steward.Project{Name: "example", Verify: &steward.Verb{
 			Steps: []steward.Step{step(kept, "Tests", record.PhaseTest, nil)},
@@ -352,6 +357,38 @@ func TestReplayed(t *testing.T) {
 	)
 }
 
+// TestReplayNoneReplaysNothing fails a step that says it replayed its verdict, and refuses a Replayed unit, when
+// STEWARD_REPLAY is None, since that run reads nothing kept; with Kept, the same steps replay.
+func TestReplayNoneReplaysNothing(t *testing.T) {
+	t.Parallel()
+	unitAnswers := make(chan error, 2)
+	project := verifyProject(
+		step(&journal{}, "Lint", record.PhaseCheck, func(stepContext *steward.Context) error {
+			unitAnswers <- stepContext.Unit(record.UnitEnded{Name: "reader", Outcome: record.StepReplayed})
+			return nil
+		}),
+		step(&journal{}, "Tests", record.PhaseTest, func(*steward.Context) error { return steward.Replayed() }),
+	)
+	none := runVerb(t, project, setup{arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": "None"}})
+	expectExit(t, none, 1)
+	if answer := <-unitAnswers; answer == nil || !strings.Contains(answer.Error(), "STEWARD_REPLAY is None") {
+		t.Errorf("a Replayed unit under None was answered %v", answer)
+	}
+	expectRecord(t, readLog(t, none),
+		"Begin Verify", "Started Lint", "Ended Lint Passed", "Started Tests",
+		"Failure Tests: the step says its verdict was replayed, and STEWARD_REPLAY is None, so nothing kept may be replayed",
+		"Ended Tests Failed", "End Failed",
+	)
+	kept := runVerb(t, project, setup{arguments: []string{"verify"}, variables: map[string]string{"STEWARD_REPLAY": "Kept"}})
+	expectExit(t, kept, 0)
+	if answer := <-unitAnswers; answer != nil {
+		t.Errorf("a Replayed unit under Kept was answered %v", answer)
+	}
+	expectRecord(t, readLog(t, kept),
+		"Begin Verify", "Started Lint", "Unit Lint reader", "Ended Lint Passed", "Started Tests", "Ended Tests Replayed", "End Passed",
+	)
+}
+
 // TestFailureSaidFailsTheStep fails a step that recorded a Failure even when it returned nil, and adds no
 // second Failure for it.
 func TestFailureSaidFailsTheStep(t *testing.T) {
@@ -367,6 +404,40 @@ func TestFailureSaidFailsTheStep(t *testing.T) {
 	)
 	if !strings.Contains(result.stderr, "rerun it alone: go test ./reader -run TestReader") {
 		t.Errorf("standard error doesn't say how to rerun the failure:\n%s", result.stderr)
+	}
+}
+
+// TestFailStopsTheCaller has a helper record its Failure through Fail and hand the answer back: the caller
+// stops there, since the answer is ErrStepFailed rather than nil, and the step ends Failed with that one
+// Failure and no second one for the error it returned. Fail on a step that has ended answers ErrStepEnded.
+func TestFailStopsTheCaller(t *testing.T) {
+	t.Parallel()
+	// The step has ended by the time runVerb returns, so reading what it kept here races with nothing.
+	var late *steward.Context
+	var answer error
+	project := verifyProject(
+		step(&journal{}, "Publish", record.PhaseTest, func(stepContext *steward.Context) error {
+			late = stepContext
+			check := func() error {
+				return stepContext.Fail(record.Failure{Message: "the registry didn't answer", Rerun: new("npm view example")})
+			}
+			answer = check()
+			if answer != nil {
+				return answer
+			}
+			return stepContext.Count("published", 1)
+		}),
+	)
+	result := runVerb(t, project, setup{arguments: []string{"verify"}})
+	expectExit(t, result, 1)
+	expectRecord(t, readLog(t, result),
+		"Begin Verify", "Started Publish", "Failure Publish: the registry didn't answer", "Ended Publish Failed", "End Failed",
+	)
+	if !errors.Is(answer, steward.ErrStepFailed) {
+		t.Errorf("Fail answered %v, and the caller would go on", answer)
+	}
+	if answer := late.Fail(record.Failure{Message: "too late"}); !errors.Is(answer, steward.ErrStepEnded) {
+		t.Errorf("Fail on an ended step answered %v", answer)
 	}
 }
 
@@ -762,11 +833,14 @@ func TestInputsReachTheStep(t *testing.T) {
 		"STEWARD_TASK":      "finish the reader",
 		"STEWARD_BASELINE":  base64.StdEncoding.EncodeToString([]byte(`{"build":41.2}`)),
 		"STEWARD_CACHE":     "cache",
+		"STEWARD_BASE":      exampleBase,
+		"STEWARD_REPLAY":    "None",
 	}})
 	expectExit(t, result, 0)
 	inputs := <-seen
 	if inputs.Event != steward.EventPush || *inputs.Candidate != exampleCommit || *inputs.Task != "finish the reader" ||
-		string(inputs.Baseline) != `{"build":41.2}` || *inputs.Cache != "cache" || inputs.History != nil {
+		string(inputs.Baseline) != `{"build":41.2}` || *inputs.Cache != "cache" || inputs.History != nil ||
+		inputs.Base == nil || *inputs.Base != exampleBase || inputs.Replay != steward.ReplayNone {
 		t.Errorf("the step saw %+v", inputs)
 	}
 	read := readLog(t, result)
@@ -781,8 +855,34 @@ func TestInputsReachTheStep(t *testing.T) {
 		return nil
 	}))
 	expectExit(t, runVerb(t, project, setup{arguments: []string{"verify"}, variables: map[string]string{"STEWARD_BASELINE": ""}}), 0)
-	if inputs := <-seen; inputs.Event != steward.EventAsk || inputs.Baseline != nil || inputs.Candidate != nil {
+	if inputs := <-seen; inputs.Event != steward.EventAsk || inputs.Baseline != nil || inputs.Candidate != nil ||
+		inputs.Base != nil || inputs.Replay != steward.ReplayKept {
 		t.Errorf("with nothing given the step saw %+v", inputs)
+	}
+}
+
+// TestInputsAreReadOnce hands every step the inputs as the run began, though an earlier step set their variables
+// to other values, some of them unreadable: nothing a step does moves what the runner handed.
+func TestInputsAreReadOnce(t *testing.T) {
+	t.Parallel()
+	seen := make(chan steward.Inputs, 1)
+	variables := map[string]string{"STEWARD_BASE": exampleBase}
+	project := verifyProject(
+		step(&journal{}, "Toolchain", record.PhasePrepare, func(*steward.Context) error {
+			variables["STEWARD_BASE"] = "HEAD^"
+			variables["STEWARD_REPLAY"] = "None"
+			variables["STEWARD_EVENT"] = "Land"
+			return nil
+		}),
+		step(&journal{}, "Tests", record.PhaseTest, func(stepContext *steward.Context) error {
+			seen <- stepContext.Inputs
+			return nil
+		}),
+	)
+	result := runVerb(t, project, setup{arguments: []string{"verify"}, variables: variables})
+	expectExit(t, result, 0)
+	if inputs := <-seen; inputs.Base == nil || *inputs.Base != exampleBase || inputs.Replay != steward.ReplayKept || inputs.Event != steward.EventAsk {
+		t.Errorf("a later step saw %+v, want the base, the replay and the event as the run began", inputs)
 	}
 }
 

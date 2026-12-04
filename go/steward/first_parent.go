@@ -1,0 +1,89 @@
+package steward
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+
+	"github.com/system-inc/steward/go/record"
+)
+
+// FirstParentStepName names the steward's own step that holds a Land's candidate to its base. A project's own
+// step may not take it, since a record holds each step name once.
+const FirstParentStepName = "FirstParent"
+
+// firstParentDescription says what the FirstParent step checks, for --help and explain's declaration, and that
+// it is the library's own rather than the project's.
+const firstParentDescription = "the library's own step, run on Land with STEWARD_BASE set and on no other run: the candidate's first parent is that base"
+
+// firstParentStep is the step the library runs on Land with a base, first in Preflight: the merge the runner laid
+// is judged only when the candidate is that merge, so a tree laid on anything but the base fails rather than being
+// judged as though it were the merge.
+func firstParentStep() Step {
+	return Step{Name: FirstParentStepName, Phase: record.PhasePreflight, Description: firstParentDescription, Run: checkFirstParent}
+}
+
+// orderedSteps are a verb's steps in the order they run: phase order, the project's own order within a phase,
+// and the library's FirstParent first in Preflight when withFirstParent says it runs. It still runs after a
+// Prepare step, since steps run in phase order whoever wrote them.
+func orderedSteps(held *Verb, withFirstParent bool) []Step {
+	steps := slices.Clone(held.Steps)
+	if withFirstParent {
+		steps = slices.Insert(steps, 0, firstParentStep())
+	}
+	// A stable sort keeps the project's own order within a phase.
+	slices.SortStableFunc(steps, func(first Step, second Step) int {
+		return phaseIndex(first.Phase) - phaseIndex(second.Phase)
+	})
+	return steps
+}
+
+// checkFirstParent passes when the candidate's first parent is STEWARD_BASE, reading the candidate from git's own
+// files. The candidate is STEWARD_CANDIDATE, or the checkout's HEAD when that is unset, and its history is
+// STEWARD_HISTORY's, or the checkout's when that is unset. A candidate it can't read is a refusal, never a pass.
+func checkFirstParent(stepContext *Context) error {
+	inputs := stepContext.Inputs
+	// The step runs only with a base, and says so rather than read a nil one should that ever change.
+	if inputs.Base == nil {
+		return Refuse(VariableBase + " is unset, and the first parent check needs the base to hold the candidate to")
+	}
+	candidate := inputs.Candidate
+	if candidate == nil {
+		candidate = readHead(stepContext.WorkingDirectory)
+	}
+	if candidate == nil {
+		return Refuse(fmt.Sprintf("%s is unset and the checkout's HEAD can't be read, so there is no candidate to hold to %s", VariableCandidate, VariableBase))
+	}
+	gitDirectory, found := gitDirectoryOf(stepContext.WorkingDirectory)
+	source := "the checkout's history"
+	if inputs.History != nil {
+		gitDirectory, found = historyGitDirectory(stepContext.WorkingDirectory, *inputs.History), true
+		source = VariableHistory
+	}
+	if !found {
+		return Refuse(fmt.Sprintf("the checkout holds no git directory and %s is unset, so the candidate %s can't be read", VariableHistory, *candidate))
+	}
+	parent, failure := readFirstParent(gitDirectory, *candidate)
+	if failure != nil {
+		return Refuse(fmt.Sprintf("the candidate %s can't be read from %s: %v", *candidate, source, failure))
+	}
+	if parent == nil {
+		return fmt.Errorf("the candidate %s has no parent, and %s is %s, so it isn't a merge laid on the base", *candidate, VariableBase, *inputs.Base)
+	}
+	if *parent != *inputs.Base {
+		return fmt.Errorf("the candidate %s has the first parent %s, and %s is %s, so it isn't the merge laid on the base", *candidate, *parent, VariableBase, *inputs.Base)
+	}
+	return nil
+}
+
+// historyGitDirectory is the git directory STEWARD_HISTORY names, read from the project's root when relative: the
+// .git of a checkout, or the directory itself when it is a bare repository.
+func historyGitDirectory(root string, history string) string {
+	if !filepath.IsAbs(history) {
+		history = filepath.Join(root, history)
+	}
+	if gitDirectory, found := gitDirectoryOf(history); found {
+		return gitDirectory
+	}
+	return history
+}

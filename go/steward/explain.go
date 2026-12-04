@@ -14,7 +14,10 @@ import (
 )
 
 // declarationOf is what the project checks and needs, as explain's record holds it. Its inputs name every
-// STEWARD_ variable, since Run reads each of them strictly before any step, and then the project's own.
+// STEWARD_ variable, since Run reads each of them strictly before any step, and then the project's own. Each
+// verb's steps hold the library's FirstParent, since any verb that runs steps may run on Land with a base, and a
+// record that shows a step the declaration never named would leave a person asking where it came from; its
+// description says it is the library's and when it runs.
 func declarationOf(project Project) record.Declaration {
 	declaration := record.Declaration{
 		Toolchains: project.Toolchains,
@@ -27,10 +30,7 @@ func declarationOf(project Project) record.Declaration {
 		if held == nil {
 			continue
 		}
-		steps := slices.Clone(held.Steps)
-		slices.SortStableFunc(steps, func(first Step, second Step) int {
-			return phaseIndex(first.Phase) - phaseIndex(second.Phase)
-		})
+		steps := orderedSteps(held, true)
 		declared := record.DeclaredVerb{Verb: known.verb, Steps: []record.DeclaredStep{}}
 		for _, step := range steps {
 			declaredStep := record.DeclaredStep{Name: step.Name, Phase: step.Phase}
