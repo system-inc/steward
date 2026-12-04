@@ -1,0 +1,2 @@
+# go build run in command/steward writes the steward binary beside its source.
+/command/steward/steward

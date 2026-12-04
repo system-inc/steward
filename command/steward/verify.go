@@ -3,12 +3,11 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
+	"github.com/system-inc/steward/go/gotest"
 	"github.com/system-inc/steward/go/record"
 	"github.com/system-inc/steward/go/steward"
 )
@@ -38,7 +37,7 @@ func checkToolchain(stepContext *steward.Context) error {
 // checkFormat holds every Go module to gofmt. gofmt is run from the root with the module as its argument, so
 // the files it lists are already relative to the root.
 func checkFormat(stepContext *steward.Context) error {
-	modules, failure := goModules(stepContext.WorkingDirectory)
+	modules, failure := gotest.Modules(stepContext.WorkingDirectory)
 	if failure != nil {
 		return failure
 	}
@@ -133,62 +132,6 @@ func checkDashes(stepContext *steward.Context) error {
 		Lines:   found,
 		Rerun:   new(dashesRerun),
 	})
-}
-
-// vetFindingPattern is one finding go vet prints: a file, its line and column, and what it found.
-var vetFindingPattern = regexp.MustCompile(`^(?:\./)?([^\s:]+\.go):(\d+):(\d+): (.+)$`)
-
-// vetModules runs go vet over every package of every module, each from its own directory. Every module is
-// vetted even after one fails, so one run says all there is to fix.
-func vetModules(stepContext *steward.Context) error {
-	modules, failure := goModules(stepContext.WorkingDirectory)
-	if failure != nil {
-		return failure
-	}
-	for _, module := range modules {
-		result, failure := stepContext.RunTool(steward.Tool{Name: "go", Arguments: []string{"vet", "./..."}, Directory: module})
-		if failure != nil {
-			return failure
-		}
-		outcome := record.StepPassed
-		if result.Failed() {
-			outcome = record.StepFailed
-		}
-		if failure := stepContext.Unit(record.UnitEnded{Name: module, Outcome: outcome, Seconds: result.Seconds}); failure != nil {
-			return failure
-		}
-		if !result.Failed() {
-			continue
-		}
-		for _, line := range linesOf(string(result.Output)) {
-			parts := vetFindingPattern.FindStringSubmatch(line)
-			if parts == nil {
-				continue
-			}
-			file := path.Join(module, parts[1])
-			// A finding outside the module is in a file this step didn't vet, and a Finding names only the
-			// project's own files.
-			if strings.HasPrefix(file, "../") {
-				continue
-			}
-			lineNumber, _ := strconv.ParseUint(parts[2], 10, 64)
-			columnNumber, _ := strconv.ParseUint(parts[3], 10, 64)
-			if failure := stepContext.Finding(record.Finding{
-				File: file, Line: new(lineNumber), Column: new(columnNumber), Rule: "Vet", Message: parts[4],
-			}); failure != nil {
-				return failure
-			}
-		}
-		if failure := stepContext.Failure(record.Failure{
-			Where:   new(module),
-			Message: "go vet found problems in " + module,
-			Lines:   result.Lines(),
-			Rerun:   new(shellCommand("go", "-C", module, "vet", "./...")),
-		}); failure != nil {
-			return failure
-		}
-	}
-	return nil
 }
 
 // checkFixtures runs the conformance generator's own drift check, which fails on any fixture that differs from

@@ -10,6 +10,7 @@ package main
 import (
 	"os"
 
+	"github.com/system-inc/steward/go/gotest"
 	"github.com/system-inc/steward/go/record"
 	"github.com/system-inc/steward/go/steward"
 )
@@ -26,6 +27,7 @@ var project = steward.Project{
 		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain, Description: toolchainDescription},
 		{Name: "Format", Phase: record.PhasePreflight, Run: checkFormat, Description: "every Go module is laid out as gofmt lays it out"},
 		{Name: "Dashes", Phase: record.PhasePreflight, Run: checkDashes, Description: "no file outside the fixtures holds an em-dash or an en-dash"},
+		{Name: "Build", Phase: record.PhaseBuild, Run: buildModules, Description: "every Go module builds, so a compile error stops the run before the tests"},
 		{Name: "Vet", Phase: record.PhaseCheck, Run: vetModules, Description: "go vet finds nothing in any module"},
 		{Name: "Fixtures", Phase: record.PhaseCheck, Run: checkFixtures, Description: "every conformance fixture is what the case that writes it writes"},
 		{Name: "Names", Phase: record.PhaseCheck, Run: checkNames, Description: "no file names a project that uses this library"},
@@ -35,6 +37,16 @@ var project = steward.Project{
 		{Name: "Toolchain", Phase: record.PhasePreflight, Run: checkToolchain, Description: toolchainDescription},
 		{Name: "Fixtures", Phase: record.PhaseBuild, Run: generateFixtures, Description: "writes every conformance fixture again, and removes any no case writes"},
 	}},
+}
+
+// buildModules builds every Go module of the workspace, writing nothing into the tree.
+func buildModules(stepContext *steward.Context) error {
+	return gotest.BuildModules(stepContext, gotest.ModulesPlan{})
+}
+
+// vetModules runs go vet over every Go module of the workspace.
+func vetModules(stepContext *steward.Context) error {
+	return gotest.VetModules(stepContext, gotest.ModulesPlan{})
 }
 
 // toolchainDescription says what the Toolchain step checks, the same on every verb that runs it.
