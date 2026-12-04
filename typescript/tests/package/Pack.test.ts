@@ -131,8 +131,10 @@ describe('the package', function () {
     // tools, so what a project installs is exactly what it imports.
     test('packs only the build and what npm always carries', function () {
         const paths = entries.map((entry) => entry.path).sort();
-        const stray = paths.filter((path) => path !== 'package/package.json' && path !== 'package/README.md' && !/^package\/build\/.+\.(js|d\.ts)$/u.test(path));
+        const stray = paths.filter((path) => path !== 'package/package.json' && path !== 'package/README.md' && path !== 'package/LICENSE-MIT' && path !== 'package/LICENSE-APACHE' && !/^package\/build\/.+\.(js|d\.ts)$/u.test(path));
         expect(stray).toEqual([]);
+        // Both licenses ship, so what a project installs carries the terms it is used under.
+        expect(paths.filter((path) => path.startsWith('package/LICENSE-'))).toEqual(['package/LICENSE-APACHE', 'package/LICENSE-MIT']);
         const built = sourceFiles().flatMap((file) => ['package/build/' + file.replace(/\.ts$/u, '.js'), 'package/build/' + file.replace(/\.ts$/u, '.d.ts')]);
         expect(paths.filter((path) => path.startsWith('package/build/'))).toEqual(built.sort());
     });

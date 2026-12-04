@@ -45,3 +45,9 @@ go run ./command/steward explain     what it checks and needs, or a record it wr
 - **Fails closed.** A step that didn't run never reads as passed, a missing fact never reads as unchanged, and an unreadable record is no record, said why.
 - **Hermetic tests.** A test reads only this repository and its own temporary directory, and starts no outside tool.
 - **Through a pull request.** Changes reach main only through a pull request judged by this repository's own steward, and every version is tagged only with a person's yes, since a published version is permanent.
+
+## License
+
+steward is licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license ([LICENSE-MIT](LICENSE-MIT)), at your option.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in steward, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
