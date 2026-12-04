@@ -1,0 +1,23 @@
+{
+    "name": "@system-inc/steward",
+    "version": "0.0.0",
+    "description": "The steward contract for TypeScript projects: the record, the verbs' skeleton and a test kit for vitest.",
+    "license": "UNLICENSED",
+    "private": true,
+    "type": "module",
+    "engines": {
+        "node": ">=24"
+    },
+    "exports": {
+        "./*": "./source/*.ts"
+    },
+    "scripts": {
+        "check": "tsc --noEmit",
+        "test": "vitest run"
+    },
+    "devDependencies": {
+        "@types/node": "24.19.1",
+        "typescript": "7.0.2",
+        "vitest": "4.1.11"
+    }
+}

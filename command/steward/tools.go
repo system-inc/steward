@@ -11,16 +11,22 @@ import (
 	"strings"
 )
 
-// projectFiles are every regular file under the project's root but git's own, relative to the root with
-// forward slashes, in lexical order. The working tree is read rather than git's index, so a file not yet
-// added is judged before it can be committed.
+// isSetAside says whether a directory holds what isn't the project's own: git's, and the TypeScript package's
+// dependencies, laid by pnpm from its lockfile, which name and write what their own authors chose.
+func isSetAside(name string) bool {
+	return name == ".git" || name == "node_modules"
+}
+
+// projectFiles are every regular file under the project's root but what isSetAside sets aside, relative to the root
+// with forward slashes, in lexical order. The working tree is read rather than git's index, so a file not yet added
+// is judged before it can be committed.
 func projectFiles(root string) ([]string, error) {
 	var files []string
 	failure := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkFailure error) error {
 		if walkFailure != nil {
 			return walkFailure
 		}
-		if entry.IsDir() && entry.Name() == ".git" {
+		if entry.IsDir() && isSetAside(entry.Name()) {
 			return filepath.SkipDir
 		}
 		if !entry.Type().IsRegular() {
