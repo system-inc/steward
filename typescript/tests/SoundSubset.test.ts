@@ -119,14 +119,14 @@ function countNewlines(text: string): number {
     return count;
 }
 
-// Every TypeScript file of the package but its dependencies, relative to the package's root.
+// Every TypeScript file of the package but its dependencies and its build, relative to the package's root.
 function packageFiles(): string[] {
     const root = NodePath.dirname(import.meta.dirname);
     const files: string[] = [];
     const walk = function (directory: string): void {
         for(const entry of NodeFileSystem.readdirSync(directory, { withFileTypes: true })) {
             const full = NodePath.join(directory, entry.name);
-            if(entry.isDirectory() && entry.name !== 'node_modules') {
+            if(entry.isDirectory() && entry.name !== 'node_modules' && entry.name !== 'build') {
                 walk(full);
             }
             else if(entry.isFile() && entry.name.endsWith('.ts')) {

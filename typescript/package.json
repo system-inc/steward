@@ -3,15 +3,22 @@
     "version": "0.0.0",
     "description": "The steward contract for TypeScript projects: the record, the verbs' skeleton and a test kit for vitest.",
     "license": "UNLICENSED",
-    "private": true,
     "type": "module",
     "engines": {
-        "node": ">=24"
+        "node": ">=24.14.1"
     },
     "exports": {
-        "./*": "./source/*.ts"
+        "./*": {
+            "types": "./build/*.d.ts",
+            "default": "./build/*.js"
+        }
     },
+    "files": [
+        "build"
+    ],
     "scripts": {
+        "build": "node --eval \"require('node:fs').rmSync('build', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+        "prepack": "node --eval \"require('node:fs').rmSync('build', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
         "check": "tsc --noEmit",
         "test": "vitest run"
     },
