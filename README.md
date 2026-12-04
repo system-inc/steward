@@ -24,7 +24,7 @@ typescript/      the npm package, @system-inc/steward
 
 The contract is the steward. Each implementation speaks it, and the conformance suite holds every one of them to it with the same fixtures. A change to the contract lands with its fixtures and every implementation in the same pull request.
 
-A project imports the library by version, a module or a package, and keeps only its own recipes: its steps, its checks, its measurements.
+A project holds the library at a pinned version and keeps only its own recipes: its steps, its checks, its measurements. A Go project requires `github.com/system-inc/steward/go` at a tagged version in its go.mod, so go.sum verifies every byte and nothing is checked out beside it. A TypeScript project may hold this repository as a git submodule under `libraries/steward` and import `libraries/steward/typescript` from source, as it holds its other libraries, or install the npm package once one is published. Either way the version is a pin the project moves in a commit of its own.
 
 ## Its own steward
 
