@@ -130,15 +130,15 @@ func parseCommit(name string, content []byte) (commitObject, error) {
 	return read, nil
 }
 
-// treeEntry is one entry of a tree: its mode as git writes it, its name, and the object it names.
-type treeEntry struct {
+// gitTreeEntry is one entry of a tree: its mode as git writes it, its name, and the object it names.
+type gitTreeEntry struct {
 	mode   string
 	name   string
 	object string
 }
 
 // readTree reads the tree named and its entries, an error for an object that isn't a tree.
-func (store objectStore) readTree(name string) ([]treeEntry, error) {
+func (store objectStore) readTree(name string) ([]gitTreeEntry, error) {
 	kind, content, failure := store.read(name)
 	if failure != nil {
 		return nil, failure
@@ -152,8 +152,8 @@ func (store objectStore) readTree(name string) ([]treeEntry, error) {
 // parseTree reads a tree's content: each entry its mode in octal digits, a space, its name, a zero byte, then the
 // 20 bytes of the object it names. A tree that names one entry twice is refused rather than read as either, since
 // which of the two git would answer is no reader's to guess.
-func parseTree(name string, content []byte) ([]treeEntry, error) {
-	entries := []treeEntry{}
+func parseTree(name string, content []byte) ([]gitTreeEntry, error) {
+	entries := []gitTreeEntry{}
 	seen := map[string]bool{}
 	for rest := content; len(rest) > 0; {
 		mode, afterMode, spaced := bytes.Cut(rest, []byte(" "))
@@ -165,7 +165,7 @@ func parseTree(name string, content []byte) ([]treeEntry, error) {
 			return nil, fmt.Errorf("the tree %s names %q twice", name, entryName)
 		}
 		seen[string(entryName)] = true
-		entries = append(entries, treeEntry{mode: string(mode), name: string(entryName), object: hex.EncodeToString(afterName[:20])})
+		entries = append(entries, gitTreeEntry{mode: string(mode), name: string(entryName), object: hex.EncodeToString(afterName[:20])})
 		rest = afterName[20:]
 	}
 	return entries, nil
@@ -185,16 +185,16 @@ func isOctal(text []byte) bool {
 
 // entryAt reads the entry a tree records at a slash-separated path, reading only the trees along it, and answers
 // found false when the tree records nothing there.
-func (store objectStore) entryAt(tree string, path string) (entry treeEntry, found bool, failure error) {
+func (store objectStore) entryAt(tree string, path string) (entry gitTreeEntry, found bool, failure error) {
 	names := strings.Split(path, "/")
-	current := treeEntry{mode: treeMode, object: tree}
+	current := gitTreeEntry{mode: treeMode, object: tree}
 	for _, name := range names {
 		if !isTreeMode(current.mode) {
-			return treeEntry{}, false, nil
+			return gitTreeEntry{}, false, nil
 		}
 		entries, failure := store.readTree(current.object)
 		if failure != nil {
-			return treeEntry{}, false, failure
+			return gitTreeEntry{}, false, failure
 		}
 		next := -1
 		for index := range entries {
@@ -204,7 +204,7 @@ func (store objectStore) entryAt(tree string, path string) (entry treeEntry, fou
 			}
 		}
 		if next < 0 {
-			return treeEntry{}, false, nil
+			return gitTreeEntry{}, false, nil
 		}
 		current = entries[next]
 	}
