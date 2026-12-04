@@ -17,7 +17,7 @@ import (
 //
 // The kit then runs as a runner runs it, through steward.Run on a Land, the merge the candidate and what it was laid
 // onto the base: the library's own FirstParent, then NotHeldByBase, SubmodulesPinned, and SubjectsFit when the project
-// declares a rule. Each reads the merge from the worktree's own git directory, where commit-tree wrote it. The record
+// declares a rule, then the project's own Preflight steps, its scans of the merge. Each reads the merge from the worktree's own git directory, where commit-tree wrote it. The record
 // such a run writes is kept back, as it is from a person's terminal, since submit writes none; the steps' lines and
 // any failure are said on standard error.
 
@@ -65,14 +65,15 @@ func preflightCheck(session *session, declaration Declaration, environment stewa
 		if declaration.Subjects == nil {
 			note += ", subjects unchecked: the project declares no rule"
 		}
-		code := steward.Run(kitProject(declaration.Subjects), []string{"verify"}, steward.Environment{
+		code := steward.Run(kitProject(declaration.Subjects, declaration.Preflight), []string{"verify"}, steward.Environment{
 			StandardOutput:   checking.StandardError,
 			StandardError:    checking.StandardError,
-			Variables:        map[string]string{steward.VariableEvent: string(steward.EventLand), steward.VariableCandidate: laid.merge, steward.VariableBase: laid.onto},
+			Variables:        kitVariables(environment.Variables, laid),
 			WorkingDirectory: session.root,
 			// submit writes no record, so the run keeps its record back as it does from a person's terminal.
 			StandardOutputIsTerminal: true,
 			Now:                      environment.Now,
+			Tools:                    environment.Tools,
 		})
 		if code != 0 {
 			return note, fmt.Errorf("the preflight kit's verify of the merge %s exited %d, in its words above", short(laid.merge), code)
@@ -81,13 +82,32 @@ func preflightCheck(session *session, declaration Declaration, environment stewa
 	}}
 }
 
-// kitProject holds verify with the library's preflight kit, SubjectsFit among it only when there is a rule.
-func kitProject(rule steward.SubjectRule) steward.Project {
+// kitProject holds verify with the library's preflight kit, SubjectsFit among it only when there is a rule, then
+// the project's own steps. Steps run in phase order and keep their order within a phase, so a project's Preflight step
+// runs after the kit's.
+func kitProject(rule steward.SubjectRule, own []steward.Step) steward.Project {
 	steps := []steward.Step{steward.NotHeldByBase(notHeldStepName), steward.SubmodulesPinned(pinnedStepName)}
 	if rule != nil {
 		steps = append(steps, steward.SubjectsFit(subjectsStepName, rule))
 	}
+	steps = append(steps, own...)
 	return steward.Project{Name: "submit-preflight", Verify: &steward.Verb{Steps: steps}}
+}
+
+// kitVariables are the variables the kit's Land of the merge runs with: the process's, so a project's step runs its
+// programs as the author's shell would, with every STEWARD_ variable of the process's taken out, since it is the
+// merge this run judges and not whatever a runner handed the shell, and the event, candidate and base set.
+func kitVariables(process map[string]string, laid merged) map[string]string {
+	variables := map[string]string{}
+	for name, value := range process {
+		if !strings.HasPrefix(name, "STEWARD_") {
+			variables[name] = value
+		}
+	}
+	variables[steward.VariableEvent] = string(steward.EventLand)
+	variables[steward.VariableCandidate] = laid.merge
+	variables[steward.VariableBase] = laid.onto
+	return variables
 }
 
 // layMerge lays the merge the queue would make of head onto the newest by committer date of origin's base and the

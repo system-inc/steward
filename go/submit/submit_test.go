@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/system-inc/steward/go/record"
 	"github.com/system-inc/steward/go/steward"
 )
 
@@ -530,6 +531,8 @@ func TestSubmitRefusesWhatItCantRun(t *testing.T) {
 		{"a branch git refuses", declared(), append(slices.Clone(standardArguments), "--branch", "a..b"), `"a..b" is no branch's name git takes`},
 		{"no repository", Declaration{Base: "main"}, standardArguments, "gh names one as owner/name"},
 		{"a check with nothing to run", declared(Check{Said: "the tests"}), standardArguments, "the project's check 1 needs"},
+		{"a preflight step named as the kit's", withPreflight(declared(), steward.Step{Name: notHeldStepName, Phase: record.PhasePreflight, Run: func(*steward.Context) error { return nil }}), standardArguments, `step "NotHeldByBase" takes a name`},
+		{"a preflight step named FirstParent", withPreflight(declared(), steward.Step{Name: steward.FirstParentStepName, Phase: record.PhasePreflight, Run: func(*steward.Context) error { return nil }}), standardArguments, `step "FirstParent" takes a name`},
 	} {
 		t.Run(refused.name, func(t *testing.T) {
 			t.Parallel()
@@ -578,4 +581,37 @@ func TestBranchAndTitleAreMadeOfTheTitle(t *testing.T) {
 	if got := titleOf("A title (#zz9)", testTask); got != "A title (#zz9)" {
 		t.Errorf("a title ending in a task is %q", got)
 	}
+}
+
+// withPreflight is declaration with the project's own steps of the merge's preflight.
+func withPreflight(declaration Declaration, steps ...steward.Step) Declaration {
+	declaration.Preflight = steps
+	return declaration
+}
+
+// A project's own step of the merge's preflight runs after the kit's, in its Land of the merge, reading the merge as
+// the candidate and what it was laid onto as the base; one that fails says its line and stops submit before the
+// project's checks, with nothing pushed.
+func TestSubmitsPreflightRunsTheProjectsOwnStepsOnTheMerge(t *testing.T) {
+	t.Parallel()
+	world := newWorld(t, "Measure the module")
+	var candidate, base string
+	scan := steward.Step{Name: "MessageScan", Phase: record.PhasePreflight, Run: func(stepContext *steward.Context) error {
+		candidate, base = *stepContext.Inputs.Candidate, *stepContext.Inputs.Base
+		return stepContext.Fail(record.Failure{Message: "the merge's message holds a word the scan refuses"})
+	}}
+	ran := world.submit(withPreflight(declared(Program("the tests", "tests")), scan), standardArguments...)
+	if ran.exit != 1 || !strings.Contains(ran.errors, "steward verify: MessageScan failed: the merge's message holds a word the scan refuses\n") {
+		t.Errorf("a failing preflight step exited %d, saying\n%s", ran.exit, ran.errors)
+	}
+	if !strings.Contains(ran.errors, subjectsStepName+" Passed") || strings.Index(ran.errors, subjectsStepName+" Passed") > strings.Index(ran.errors, "MessageScan Failed") {
+		t.Errorf("the project's step didn't run after the kit's:\n%s", ran.errors)
+	}
+	if candidate == "" || candidate == world.head || base != world.onto {
+		t.Errorf("the step read the candidate %s and the base %s, want the merge onto %s", candidate, base, world.onto)
+	}
+	if !strings.Contains(ran.output, "submit: the tests: not run\n") || world.askedAny("tests") {
+		t.Errorf("the project's checks ran after its preflight step failed:\n%s", ran.output)
+	}
+	expectNothingPushed(t, world)
 }

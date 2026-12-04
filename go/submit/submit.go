@@ -53,6 +53,13 @@ type Declaration struct {
 	// to, the merge itself among them (steward.SubjectsFit). Nil leaves the subjects unchecked, and the preflight's
 	// verdict says so.
 	Subjects steward.SubjectRule
+	// Preflight are the project's own steps of the merge's preflight, its own scans of the merge such as of its
+	// messages or a go vet of its tree, run in the kit's Land of the merge after the kit's steps. They read the merge
+	// as the candidate (Inputs.Candidate) and what it was laid onto as the base (Inputs.Base), with the worktree's root
+	// as the project's root, and run their programs through RunTool; the run declares no inputs of the project's own,
+	// so a step reads no variable through Context.Variable. A step named as one of the kit's steps or FirstParent is
+	// refused.
+	Preflight []steward.Step
 }
 
 // Check is one of the project's checks.
@@ -184,6 +191,16 @@ func checkDeclaration(declaration Declaration) error {
 		if check.Said == "" || check.Run == nil {
 			return fmt.Errorf("the project's check %d needs both what it is said as and something to run", index+1)
 		}
+	}
+	taken := []string{steward.FirstParentStepName, notHeldStepName, pinnedStepName, subjectsStepName}
+	for index, step := range declaration.Preflight {
+		switch {
+		case step.Name == "" || step.Run == nil:
+			return fmt.Errorf("the project's preflight step %d needs both a name and something to run", index+1)
+		case slices.Contains(taken, step.Name):
+			return fmt.Errorf("the project's preflight step %q takes a name the merge's preflight already runs a step under, and a record holds each name once", step.Name)
+		}
+		taken = append(taken, step.Name)
 	}
 	return nil
 }
