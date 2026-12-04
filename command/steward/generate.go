@@ -48,7 +48,7 @@ func generateFixtures(stepContext *steward.Context) error {
 		for index, line := range lines {
 			lines[index] = strings.ReplaceAll(line, scratch, "<scratch>")
 		}
-		return stepContext.Failure(record.Failure{
+		return stepContext.Fail(record.Failure{
 			Message: "the conformance generator failed to write its cases",
 			Lines:   lines,
 			Rerun:   new(shellCommand("go", "-C", generatorDirectory, "run", ".", "-write")),

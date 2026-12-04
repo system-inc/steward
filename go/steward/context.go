@@ -109,8 +109,26 @@ func (stepContext *Context) Finding(finding record.Finding) error {
 	return stepContext.write(finding)
 }
 
-// Failure records why the step failed. Its Step is filled in. A step that records a Failure ends Failed
-// even when it returns nil, since a record that says why a step failed is never read as a pass.
+// ErrStepFailed is what Fail answers once the step's Failure is recorded. A step that returns it ends Failed
+// with that Failure alone, since the Failure already says why.
+var ErrStepFailed = errors.New("steward: the step recorded why it failed")
+
+// Fail records why the step failed, as Failure does, and answers ErrStepFailed for the step to return. It is
+// the way to fail a step: a helper that fails through it hands its caller an error, so the caller stops there
+// instead of going on to publish or land what the failed check was guarding. Once the step has ended it
+// answers ErrStepEnded.
+func (stepContext *Context) Fail(failure record.Failure) error {
+	if written := stepContext.Failure(failure); written != nil {
+		return written
+	}
+	return ErrStepFailed
+}
+
+// Failure records why the step failed and answers nil, so a step that names each of several failures, such
+// as every failing test, records them all before it returns. Its Step is filled in. A step that records a
+// Failure ends Failed even when it returns nil, since a record that says why a step failed is never read as
+// a pass. A step that fails once, or a helper that fails for its caller, uses Fail instead, whose answer
+// stops the caller.
 func (stepContext *Context) Failure(failure record.Failure) error {
 	failure.Step = stepContext.step.Name
 	if written := stepContext.write(failure); written != nil {

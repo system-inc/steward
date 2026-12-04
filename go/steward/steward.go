@@ -69,7 +69,7 @@ type Step struct {
 	// says nothing, and the declaration leaves it out.
 	Description string
 	// Run does the step's work. Nil is Passed; Replayed(), Refuse(reason) and NotNow(reason) say the rest;
-	// any other error is Failed.
+	// any other error is Failed. A step fails with a reason of its own by returning Context.Fail's answer.
 	Run func(*Context) error
 }
 
