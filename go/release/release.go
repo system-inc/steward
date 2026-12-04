@@ -1,0 +1,269 @@
+// Package release is a project's `steward release` from its declaration: how it numbers its versions, what it ships
+// and what that is built from, its targets, and where it publishes. A project's own steward declares these and gets
+// the steps, so its release holds its targets and grammar and nothing else:
+//
+//	project.Release = declaration.Verb()
+//	project.Inputs = append(project.Inputs, declaration.Inputs()...)
+//
+// Each step is also a function a project may call from steps of its own, through the step's Context and RunTool, so
+// no part of a release starts a program a test can't fake.
+package release
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/system-inc/steward/go/record"
+	"github.com/system-inc/steward/go/steward"
+)
+
+// Declaration is everything a project says about its release.
+type Declaration struct {
+	// Versioning is how its versions are numbered and tagged.
+	Versioning Versioning
+	// Shipped are what a release ships, compared with the last release before anything builds.
+	Shipped []Shipped
+	// Build is how its binaries are built.
+	Build Build
+	// Signing, when set, signs and notarizes its Mac binaries with the identity the runner hands in.
+	Signing *SigningInputs
+	// Npm, when set, packages its binaries for npm and publishes them.
+	Npm *Npm
+	// Page, when set, makes its tag and its GitHub release page with SHA256SUMS. The page's repository is also where
+	// npm's publishing reads the release tags from, so a release to npm names one.
+	Page *Page
+}
+
+// check refuses a Declaration whose parts can't make a release.
+func (declaration Declaration) check() error {
+	failures := []error{declaration.Versioning.check(), declaration.Build.check()}
+	if len(declaration.Shipped) == 0 {
+		failures = append(failures, errors.New("release: a release ships at least one thing, and none was declared"))
+	}
+	if declaration.Npm != nil {
+		failures = append(failures, declaration.Npm.check())
+		if declaration.Page == nil {
+			failures = append(failures, errors.New("release: publishing to npm reads the release tags from the page's repository, and no page is declared"))
+		}
+	}
+	if declaration.Page != nil {
+		failures = append(failures, declaration.Page.check())
+	}
+	return errors.Join(failures...)
+}
+
+// Inputs are the variables the release reads beyond the STEWARD_ ones, for the project's Inputs.
+func (declaration Declaration) Inputs() []string {
+	if declaration.Signing == nil {
+		return nil
+	}
+	return declaration.Signing.variables()
+}
+
+// ExpectSumsFlag names a SHA256SUMS another builder made of the same commit, which this build's must equal byte for
+// byte, so a release is published only when two builders agree.
+const ExpectSumsFlag = "expect-sums"
+
+// The steps a declaration's verb runs, by name.
+const (
+	StepVersion  = "Version"
+	StepChanged  = "Changed"
+	StepBinaries = "Binaries"
+	StepSigning  = "Signing"
+	StepSums     = "Sums"
+	StepPackages = "Packages"
+	StepNpm      = "Npm"
+	StepPage     = "Page"
+)
+
+// releaseRun is what one release's steps hand each other.
+type releaseRun struct {
+	version string
+	commit  string
+	built   Built
+	sums    string
+	packed  Packages
+}
+
+// Verb is the release verb for the declaration: it checks the version and that something shipped changed, builds,
+// signs when the declaration does, sums and checks the sums, packages for npm, and publishes. A declaration that can't
+// make a release refuses each run, saying why. One Verb holds one run at a time.
+func (declaration Declaration) Verb() *steward.Verb {
+	run := &releaseRun{}
+	declared := declaration.check()
+	steps := []steward.Step{
+		{Name: StepVersion, Phase: record.PhasePreflight, Description: "the version is the one the checkout names, and higher than every release", Run: func(stepContext *steward.Context) error {
+			*run = releaseRun{}
+			if declared != nil {
+				return steward.Refuse(declared.Error())
+			}
+			version, commit, failure := CheckVersion(stepContext, declaration.Versioning)
+			run.version, run.commit = version, commit
+			return failure
+		}},
+		{Name: StepChanged, Phase: record.PhasePreflight, Description: "something the release ships changed since the last release", Run: func(stepContext *steward.Context) error {
+			return CheckChanged(stepContext, declaration.Versioning, declaration.Shipped)
+		}},
+		{Name: StepBinaries, Phase: record.PhaseBuild, Description: "cross-builds every target with the pinned toolchain", Run: func(stepContext *steward.Context) error {
+			built, failure := CrossBuild(stepContext, declaration.Build, run.version, run.commit)
+			run.built = built
+			return failure
+		}},
+	}
+	if declaration.Signing != nil {
+		steps = append(steps, steward.Step{Name: StepSigning, Phase: record.PhaseBuild, Description: "signs and notarizes the Mac binaries", Run: func(stepContext *steward.Context) error {
+			signing, failure := ReadSigning(stepContext, *declaration.Signing)
+			if failure != nil {
+				return failure
+			}
+			return SignBuilt(stepContext, signing, run.built)
+		}})
+	}
+	steps = append(steps, steward.Step{Name: StepSums, Phase: record.PhaseBuild, Description: "writes SHA256SUMS, equal to --expect-sums when given", Run: func(stepContext *steward.Context) error {
+		sums, failure := WriteSums(stepContext, run.built)
+		run.sums = sums
+		return failure
+	}})
+	if declaration.Npm != nil {
+		steps = append(steps,
+			steward.Step{Name: StepPackages, Phase: record.PhasePackage, Description: "stages and packs a package for each platform and the dispatcher", Run: func(stepContext *steward.Context) error {
+				packed, failure := PackNpm(stepContext, *declaration.Npm, declaration.Build, run.built)
+				run.packed = packed
+				return failure
+			}},
+			steward.Step{Name: StepNpm, Phase: record.PhasePublish, Description: "publishes every package to npm with provenance, the dispatcher last", Run: func(stepContext *steward.Context) error {
+				return PublishNpm(stepContext, declaration.Page.Repository, declaration.Versioning, run.packed)
+			}},
+		)
+	}
+	if declaration.Page != nil {
+		steps = append(steps, steward.Step{Name: StepPage, Phase: record.PhasePublish, Description: "tags the release and makes its page with SHA256SUMS", Run: func(stepContext *steward.Context) error {
+			return PublishPage(stepContext, *declaration.Page, declaration.Versioning, run.version, run.commit, run.sums)
+		}})
+	}
+	return &steward.Verb{
+		Steps: steps,
+		Flags: []steward.Flag{{Name: ExpectSumsFlag, TakesValue: true, Help: "a SHA256SUMS another builder made of this commit, which this build's must equal"}},
+	}
+}
+
+// CheckVersion reads the version release was handed and holds it to the checkout: it must be of the series; numbered
+// by pull request, its number must be the highest merged on HEAD's first-parent history, or the commit judged isn't
+// the one the version names and the step fails; and it must be higher than every release tagged, with no tag of its
+// own, or the run is refused. It answers the version and HEAD's commit.
+func CheckVersion(stepContext *steward.Context, versioning Versioning) (string, string, error) {
+	version, given := stepContext.Flag("version")
+	if !given {
+		return "", "", steward.Refuse("release needs --version")
+	}
+	number, failure := versioning.Number(version)
+	if failure != nil {
+		return "", "", steward.Refuse(failure.Error())
+	}
+	git := GitThrough(stepContext)
+	commit, failure := headCommit(git)
+	if failure != nil {
+		return "", "", failure
+	}
+	if versioning.Numbered == NumberedByPullRequest {
+		highest, failure := HighestMergedPullRequest(git, versioning.mergeSubject())
+		if failure != nil {
+			return "", "", failure
+		}
+		if highest != number {
+			return "", "", failStep(stepContext, record.Failure{
+				Message: fmt.Sprintf("%s names pull request %d, and the checkout at %s holds %d as its highest merged, so it isn't the commit that version names", version, number, shortCommit(commit), highest),
+			})
+		}
+	}
+	planned, failure := planNumber(git, versioning, number)
+	if failure != nil {
+		return "", "", failure
+	}
+	if !planned.Higher {
+		return "", "", steward.Refuse(planned.Reason)
+	}
+	return version, commit, nil
+}
+
+// CheckChanged refuses the run when nothing the release ships changed since the last release in the checkout's
+// history, saying what it compared, so a release always means different bits and a run of nothing publishes nothing.
+func CheckChanged(stepContext *steward.Context, versioning Versioning, shipped []Shipped) error {
+	changes, failure := ShippedChanged(GitThrough(stepContext), versioning, shipped)
+	if failure != nil {
+		return failure
+	}
+	_, _ = fmt.Fprintln(stepContext.StandardOutput, changes.Said())
+	_, _ = fmt.Fprintln(stepContext.StandardOutput, changes.Line())
+	if len(changes.Changed) == 0 {
+		return steward.Refuse("nothing the release ships changed since " + changes.Since.Tag + ", so nothing is released")
+	}
+	return nil
+}
+
+// WriteSums writes built's SHA256SUMS beside its binaries, records an Artifact for each binary and for the sums, and,
+// when --expect-sums names another builder's, fails the step unless the two are equal byte for byte. It answers the
+// sums' path, relative to the project's root.
+func WriteSums(stepContext *steward.Context, built Built) (string, error) {
+	if len(built.Binaries) == 0 {
+		return "", errors.New("release: nothing was built to sum")
+	}
+	output := filepath.Join(stepContext.WorkingDirectory, filepath.FromSlash(built.Output))
+	names := []string{}
+	for _, binary := range built.Binaries {
+		names = append(names, binary.Name)
+	}
+	sums, failure := Sums(output, names)
+	if failure != nil {
+		return "", failure
+	}
+	path := built.Output + "/" + SumsFileName
+	if failure := writeFile(filepath.Join(output, SumsFileName), sums, 0o644); failure != nil {
+		return "", failure
+	}
+	for _, name := range slices.Sorted(slices.Values(names)) {
+		if failure := recordFile(stepContext, built.Output+"/"+name, nil); failure != nil {
+			return "", failure
+		}
+	}
+	if failure := recordFile(stepContext, path, nil); failure != nil {
+		return "", failure
+	}
+	_, _ = stepContext.StandardOutput.Write(sums)
+	expectedPath, given := stepContext.Flag(ExpectSumsFlag)
+	if !given {
+		return path, nil
+	}
+	if !filepath.IsAbs(expectedPath) {
+		expectedPath = filepath.Join(stepContext.WorkingDirectory, expectedPath)
+	}
+	expected, failure := os.ReadFile(expectedPath)
+	if failure != nil {
+		return "", steward.Refuse("--" + ExpectSumsFlag + " names a file that can't be read: " + unwrapPath(failure).Error())
+	}
+	if differing := SumsDiffer(expected, sums); differing != nil {
+		return "", failStep(stepContext, record.Failure{
+			Message: "this build's " + SumsFileName + " differs from the one --" + ExpectSumsFlag + " names, so the two builders didn't build the same bytes",
+			Lines:   record.FailureLines(differing),
+		})
+	}
+	_, _ = fmt.Fprintln(stepContext.StandardOutput, "the sums are the ones --"+ExpectSumsFlag+" names, byte for byte")
+	return path, nil
+}
+
+// errFailureRecorded is what failStep answers once the step's Failure is recorded.
+var errFailureRecorded = errors.New("release: the step recorded why it failed")
+
+// failStep records failure and answers an error, for a helper whose caller goes on to more work: Failure answers nil
+// once it is written, which a caller checking, packing or publishing one thing after another would read as a pass and
+// carry on past. The steward reads a step that recorded a Failure as failed whatever it returns, so the error adds no
+// second reason to the record.
+func failStep(stepContext *steward.Context, failure record.Failure) error {
+	if written := stepContext.Failure(failure); written != nil {
+		return written
+	}
+	return errFailureRecorded
+}

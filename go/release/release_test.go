@@ -1,0 +1,506 @@
+package release
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/system-inc/steward/go/steward"
+)
+
+// The fixture's two commits: the last release's, and HEAD's, one pull request later.
+var (
+	releasedCommit = fakeCommitID("released")
+	headCommitID   = fakeCommitID("head")
+)
+
+// toolTree is a small project's tree: a command that imports a package of its own module, with a test beside it.
+func toolTree(core string, coreTest string) fakeTree {
+	return fakeTree{files: map[string]string{
+		"go.mod":                       "module example.com/tool\n\ngo 1.27\n",
+		"command/tool/main.go":         "package main\n\nimport \"example.com/tool/internal/core\"\n\nfunc main() { core.Run() }\n",
+		"internal/core/core.go":        core,
+		"internal/core/core_test.go":   coreTest,
+		"internal/unshipped/helper.go": "package unshipped\n",
+	}}
+}
+
+// toolRepository is the fixture's repository: v0.2.40 released at releasedCommit, and HEAD with pull request 41 merged
+// changing what head's tree holds.
+func toolRepository(head fakeTree) *fakeRepository {
+	return &fakeRepository{
+		commits: map[string]fakeTree{
+			releasedCommit: toolTree("package core\n\nfunc Run() {}\n", "package core\n"),
+			headCommitID:   head,
+		},
+		head:     headCommitID,
+		history:  []string{headCommitID, releasedCommit},
+		subjects: []string{"Merge pull request #41 from example/change", "Merge pull request #40 from example/earlier", "an unmerged commit (#99)"},
+		tags:     []fakeTag{{name: "v0.2.40", commit: releasedCommit, annotated: fakeObject("tag", "v0.2.40")}},
+	}
+}
+
+// toolDeclaration is the fixture's release: two targets, npm, and a page.
+func toolDeclaration() Declaration {
+	return Declaration{
+		Versioning: Versioning{Series: "0.2", Numbered: NumberedByPullRequest},
+		Shipped:    []Shipped{{Name: "tool", Commands: []string{"command/tool"}}},
+		Build: Build{
+			Binary:          "tool",
+			Command:         "./command/tool",
+			Targets:         []Target{{OperatingSystem: "darwin", Architecture: "arm64", Variables: map[string]string{"GOARM64": "v8.4"}}, {OperatingSystem: "linux", Architecture: "amd64"}},
+			Toolchain:       "go1.27.4",
+			VersionVariable: "main.version",
+			CommitVariable:  "main.commit",
+			Output:          "dist/binaries",
+		},
+		Npm: &Npm{
+			Scope:            "@example",
+			Name:             "tool",
+			Commands:         []string{"t", "tool"},
+			Description:      "A tool.",
+			License:          "MIT",
+			Author:           "Example",
+			Repository:       "git+https://github.com/example/tool.git",
+			OverrideVariable: "TOOL_BINARY",
+			Files:            []string{"LICENSE"},
+			Output:           "dist/npm",
+		},
+		Page: &Page{Repository: "example/tool", NotesFile: "notes.md"},
+	}
+}
+
+// releaseWorld is a release's outside world: its repository, what GitHub's tags and npm hold, and how the build machine
+// answers.
+type releaseWorld struct {
+	repository *fakeRepository
+	root       string
+	// remoteTags are the tags GitHub lists; published are the npm packages it serves at the version.
+	remoteTags []string
+	published  []string
+	// pageSums, when set, is a page already made, with these sums.
+	pageSums string
+	// viewFails makes npm view fail for a reason other than a missing package, and tagsFail makes gh fail to list the tags.
+	viewFails bool
+	tagsFail  bool
+	// toolchain is what go env GOVERSION says; versionSays what the host's binary prints for --version, empty for the
+	// line its stamps make.
+	toolchain   string
+	versionSays string
+}
+
+// newReleaseWorld is the world a release of HEAD finds when everything is as it should be.
+func newReleaseWorld(t *testing.T, head fakeTree) *releaseWorld {
+	t.Helper()
+	root := t.TempDir()
+	for file, content := range map[string]string{"LICENSE": "the license\n", "notes.md": "what changed\n"} {
+		if failure := os.WriteFile(filepath.Join(root, file), []byte(content), 0o644); failure != nil {
+			t.Fatal(failure)
+		}
+	}
+	return &releaseWorld{repository: toolRepository(head), root: root, remoteTags: []string{"refs/tags/v0.2.40"}, toolchain: "go1.27.4"}
+}
+
+// argumentAfter is the argument after flag in arguments, empty when there is none.
+func argumentAfter(arguments []string, flag string) string {
+	index := slices.Index(arguments, flag)
+	if index < 0 || index+1 >= len(arguments) {
+		return ""
+	}
+	return arguments[index+1]
+}
+
+// tools answers every program a release runs as the world would.
+func (world *releaseWorld) tools(t *testing.T) *fakeTools {
+	return &fakeTools{answer: func(command steward.ToolCommand, input string) fakeAnswer {
+		program := strings.TrimPrefix(command.Path, "/fake/bin/")
+		arguments := command.Arguments
+		said := strings.Join(arguments, " ")
+		switch {
+		case program == "git":
+			answer, _ := world.repository.git(input, arguments...)
+			return fakeAnswer{output: answer.Output, exit: answer.ExitCode, said: strings.Join(answer.Lines, "\n")}
+		case program == "go" && said == "env GOVERSION":
+			return fakeAnswer{output: world.toolchain + "\n"}
+		case program == "go" && said == "env GOHOSTOS GOHOSTARCH":
+			return fakeAnswer{output: "linux\namd64\n"}
+		case program == "go" && arguments[0] == "build":
+			goos, _ := variable(command, "GOOS")
+			goarch, _ := variable(command, "GOARCH")
+			output := filepath.Join(command.Directory, argumentAfter(arguments, "-o"))
+			if failure := os.WriteFile(output, []byte("binary "+goos+" "+goarch+" "+argumentAfter(arguments, "-ldflags")), 0o755); failure != nil {
+				t.Errorf("the fake go couldn't write its binary: %v", failure)
+			}
+			return fakeAnswer{}
+		case strings.HasSuffix(program, "/tool-linux-amd64") && said == "--version":
+			if world.versionSays != "" {
+				return fakeAnswer{output: world.versionSays + "\n"}
+			}
+			return fakeAnswer{output: "tool 0.2.41\n"}
+		case program == "npm" && arguments[0] == "pack":
+			directory := filepath.Join(command.Directory, arguments[1])
+			manifest, failure := os.ReadFile(filepath.Join(directory, "package.json"))
+			if failure != nil {
+				return fakeAnswer{exit: 1, said: "npm ERR! no package.json"}
+			}
+			var named struct{ Name, Version string }
+			_ = json.Unmarshal(manifest, &named)
+			tarball := strings.ReplaceAll(strings.TrimPrefix(named.Name, "@"), "/", "-") + "-" + named.Version + ".tgz"
+			if failure := os.WriteFile(filepath.Join(command.Directory, argumentAfter(arguments, "--pack-destination"), tarball), manifest, 0o644); failure != nil {
+				t.Errorf("the fake npm couldn't write its tarball: %v", failure)
+			}
+			return fakeAnswer{output: fmt.Sprintf(`[{"filename": %q}]`, tarball)}
+		case program == "npm" && arguments[0] == "view":
+			if world.viewFails {
+				return fakeAnswer{exit: 1, said: "npm ERR! code ETIMEDOUT"}
+			}
+			if slices.Contains(world.published, strings.TrimSuffix(arguments[1], "@0.2.41")) {
+				return fakeAnswer{output: "0.2.41\n"}
+			}
+			return fakeAnswer{}
+		case program == "npm" && arguments[0] == "publish":
+			return fakeAnswer{}
+		case program == "gh" && arguments[0] == "api":
+			if world.tagsFail {
+				return fakeAnswer{exit: 1, said: "HTTP 502"}
+			}
+			return fakeAnswer{output: strings.Join(world.remoteTags, "\n") + "\n"}
+		case program == "gh" && said == "release view v0.2.41 --repo example/tool --json tagName":
+			if world.pageSums == "" {
+				return fakeAnswer{exit: 1, said: "release not found"}
+			}
+			return fakeAnswer{output: `{"tagName":"v0.2.41"}`}
+		case program == "gh" && arguments[0] == "release" && arguments[1] == "download":
+			if failure := os.WriteFile(argumentAfter(arguments, "--output"), []byte(world.pageSums), 0o644); failure != nil {
+				t.Errorf("the fake gh couldn't write the sums: %v", failure)
+			}
+			return fakeAnswer{}
+		case program == "gh" && arguments[0] == "release" && arguments[1] == "create":
+			return fakeAnswer{}
+		}
+		t.Errorf("the release ran something the world doesn't answer: %s %s", program, said)
+		return fakeAnswer{exit: 127}
+	}}
+}
+
+// release runs the declaration's release verb in the world with arguments after release.
+func (world *releaseWorld) release(t *testing.T, declaration Declaration, tools *fakeTools, arguments ...string) ran {
+	t.Helper()
+	project := steward.Project{Name: "tool", Release: declaration.Verb(), Inputs: declaration.Inputs()}
+	return runVerb(t, project, world.root, tools, nil, append([]string{"release"}, arguments...)...)
+}
+
+// changedHead is HEAD's tree with the shipped package changed.
+func changedHead() fakeTree {
+	return toolTree("package core\n\nfunc Run() { println(\"changed\") }\n", "package core\n")
+}
+
+// publishing are the commands that publish, in order.
+func publishing(tools *fakeTools) []string {
+	commands := []string{}
+	for _, command := range tools.commands() {
+		if strings.HasPrefix(command, "npm publish") || strings.HasPrefix(command, "gh release create") {
+			commands = append(commands, command)
+		}
+	}
+	return commands
+}
+
+func TestReleasePublishesEveryPackageThenThePage(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	tools := world.tools(t)
+	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if result.exit != 0 {
+		t.Fatalf("the release exits %d, want 0: %v\n%s", result.exit, result.failures(), result.output)
+	}
+	wantSteps := []string{"Version Passed", "Changed Passed", "Binaries Passed", "Sums Passed", "Packages Passed", "Npm Passed", "Page Passed"}
+	if got := result.steps(); !slices.Equal(got, wantSteps) {
+		t.Errorf("steps %v, want %v", got, wantSteps)
+	}
+	wantPublishing := []string{
+		"npm publish ./dist/npm/example-tool-darwin-arm64-0.2.41.tgz --access public --provenance",
+		"npm publish ./dist/npm/example-tool-linux-x64-0.2.41.tgz --access public --provenance",
+		"npm publish ./dist/npm/example-tool-0.2.41.tgz --access public --provenance",
+		"gh release create v0.2.41 ./dist/binaries/SHA256SUMS --repo example/tool --target " + headCommitID + " --title 0.2.41 --latest --notes-file ./notes.md",
+	}
+	if got := publishing(tools); !slices.Equal(got, wantPublishing) {
+		t.Errorf("published\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantPublishing, "\n"))
+	}
+	wantArtifacts := []string{
+		"Sums tool-darwin-arm64 -",
+		"Sums tool-linux-amd64 -",
+		"Sums SHA256SUMS -",
+		"Packages example-tool-darwin-arm64-0.2.41.tgz -",
+		"Packages example-tool-linux-x64-0.2.41.tgz -",
+		"Packages example-tool-0.2.41.tgz -",
+		"Npm example-tool-darwin-arm64-0.2.41.tgz https://www.npmjs.com/package/@example/tool-darwin-arm64/v/0.2.41",
+		"Npm example-tool-linux-x64-0.2.41.tgz https://www.npmjs.com/package/@example/tool-linux-x64/v/0.2.41",
+		"Npm example-tool-0.2.41.tgz https://www.npmjs.com/package/@example/tool/v/0.2.41",
+		"Page SHA256SUMS https://github.com/example/tool/releases/tag/v0.2.41",
+	}
+	if got := result.artifacts(); !slices.Equal(got, wantArtifacts) {
+		t.Errorf("artifacts\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantArtifacts, "\n"))
+	}
+}
+
+func TestReleaseBuildsReproduciblyWithThePinnedToolchain(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	tools := world.tools(t)
+	if result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41", "--dry-run"); result.exit != 0 {
+		t.Fatalf("the release exits %d, want 0: %v", result.exit, result.failures())
+	}
+	builds := 0
+	for _, command := range tools.ran {
+		if !slices.Contains(command.Arguments, "build") {
+			continue
+		}
+		builds++
+		said := strings.Join(command.Arguments, " ")
+		wantStart := "build -trimpath -buildvcs=false -ldflags -X main.version=0.2.41 -X main.commit=" + headCommitID + " -o dist/binaries/tool-"
+		if !strings.HasPrefix(said, wantStart) || !strings.HasSuffix(said, " ./command/tool") {
+			t.Errorf("go %s, want it to start %q and build ./command/tool", said, wantStart)
+		}
+		for name, want := range map[string]string{"CGO_ENABLED": "0", "GOTOOLCHAIN": "local", "GOENV": "off"} {
+			if got, _ := variable(command, name); got != want {
+				t.Errorf("go build ran with %s=%q, want %q", name, got, want)
+			}
+		}
+		goos, _ := variable(command, "GOOS")
+		level, set := variable(command, "GOARM64")
+		if goos == "darwin" && level != "v8.4" {
+			t.Errorf("darwin's build ran with GOARM64=%q, want the target's v8.4", level)
+		}
+		if goos == "linux" && set {
+			t.Errorf("linux's build ran with GOARM64=%q, which no target set and the machine's must not reach", level)
+		}
+		if flags, set := variable(command, "GOFLAGS"); set {
+			t.Errorf("go build ran with GOFLAGS=%q, which the machine's must not reach", flags)
+		}
+	}
+	if builds != 2 {
+		t.Errorf("%d builds ran, want one for each of the 2 targets", builds)
+	}
+}
+
+func TestReleaseDryRunPublishesNothing(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	tools := world.tools(t)
+	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41", "--dry-run")
+	if result.exit != 0 {
+		t.Fatalf("the dry run exits %d, want 0: %v", result.exit, result.failures())
+	}
+	wantSteps := []string{"Version Passed", "Changed Passed", "Binaries Passed", "Sums Passed", "Packages Passed", "Npm Skipped", "Page Skipped"}
+	if got := result.steps(); !slices.Equal(got, wantSteps) {
+		t.Errorf("steps %v, want %v", got, wantSteps)
+	}
+	if got := publishing(tools); len(got) > 0 {
+		t.Errorf("a dry run published %v", got)
+	}
+}
+
+func TestReleaseRefusesWhenNothingShippedChanged(t *testing.T) {
+	// Only a test changed, which no build reads.
+	world := newReleaseWorld(t, toolTree("package core\n\nfunc Run() {}\n", "package core\n\n// a test changed\n"))
+	tools := world.tools(t)
+	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if result.exit != 2 {
+		t.Fatalf("the release exits %d, want 2, refused: %v", result.exit, result.steps())
+	}
+	if want := "refused by Changed: nothing the release ships changed since v0.2.40, so nothing is released"; result.reason() != want {
+		t.Errorf("the reason is %q, want %q", result.reason(), want)
+	}
+	if slices.ContainsFunc(tools.commands(), func(command string) bool { return strings.HasPrefix(command, "go build") }) {
+		t.Error("a release with nothing changed built something")
+	}
+	if !strings.Contains(result.output, "shipped unchanged") {
+		t.Errorf("the release didn't say what it compared:\n%s", result.output)
+	}
+}
+
+func TestReleaseRefusesAVersionTheCheckoutDoesNotName(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	result := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.42")
+	if result.exit != 1 || !slices.Equal(result.steps()[:1], []string{"Version Failed"}) {
+		t.Fatalf("a version the checkout doesn't name exits %d with %v, want 1 with Version Failed", result.exit, result.steps())
+	}
+	if failures := result.failures(); len(failures) != 1 || !strings.Contains(failures[0], "holds 41 as its highest merged") {
+		t.Errorf("failures %v, want one naming the highest merged pull request", failures)
+	}
+}
+
+func TestReleaseRefusesAVersionAlreadyTagged(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.repository.tags = append(world.repository.tags, fakeTag{name: "v0.2.41", commit: fakeCommitID("elsewhere")})
+	result := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41")
+	if result.exit != 2 {
+		t.Fatalf("a version already tagged exits %d, want 2: %v", result.exit, result.steps())
+	}
+	if want := "refused by Version: the tag v0.2.41 exists already, so 0.2.41 is released once and not again"; result.reason() != want {
+		t.Errorf("the reason is %q, want %q", result.reason(), want)
+	}
+}
+
+func TestReleaseHoldsItsSumsToAnotherBuilders(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	first := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41", "--dry-run")
+	if first.exit != 0 {
+		t.Fatalf("the first build exits %d: %v", first.exit, first.failures())
+	}
+	sums, failure := os.ReadFile(filepath.Join(world.root, "dist", "binaries", SumsFileName))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	expected := filepath.Join(t.TempDir(), "expected")
+
+	if failure := os.WriteFile(expected, sums, 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	if same := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41", "--dry-run", "--expect-sums", expected); same.exit != 0 {
+		t.Errorf("a build whose sums equal the expected ones exits %d: %v", same.exit, same.failures())
+	}
+
+	flipped := []byte(string(sums))
+	flipped[0] ^= 1
+	if failure := os.WriteFile(expected, flipped, 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	tools := world.tools(t)
+	other := world.release(t, toolDeclaration(), tools, "--version", "0.2.41", "--expect-sums", expected)
+	wantSteps := []string{"Version Passed", "Changed Passed", "Binaries Passed", "Sums Failed", "Packages Skipped", "Npm Skipped", "Page Skipped"}
+	if other.exit != 1 || !slices.Equal(other.steps(), wantSteps) {
+		t.Fatalf("a build whose sums differ exits %d with %v, want 1 with %v", other.exit, other.steps(), wantSteps)
+	}
+	if failures := other.failures(); len(failures) != 1 || !strings.Contains(failures[0], "tool-darwin-arm64 is expected as") {
+		t.Errorf("failures %v, want one naming the binary whose sum differs", failures)
+	}
+	if got := publishing(tools); len(got) > 0 {
+		t.Errorf("a build whose sums differ published %v", got)
+	}
+}
+
+func TestReleaseFailsABinaryThatWasNotStamped(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.versionSays = "tool dev"
+	result := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41", "--dry-run")
+	if result.exit != 1 || !slices.Contains(result.steps(), "Binaries Failed") {
+		t.Fatalf("an unstamped binary exits %d with %v, want 1 with Binaries Failed", result.exit, result.steps())
+	}
+	if failures := result.failures(); len(failures) != 1 || !strings.Contains(failures[0], `says "tool dev", and its stamps make "tool 0.2.41"`) {
+		t.Errorf("failures %v, want one naming what the binary said", failures)
+	}
+}
+
+func TestReleaseRefusesAnotherToolchain(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.toolchain = "go1.27.5"
+	result := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41", "--dry-run")
+	if result.exit != 2 {
+		t.Fatalf("another toolchain exits %d, want 2: %v", result.exit, result.steps())
+	}
+	if want := "refused by Binaries: the release builds with go1.27.4, and the go on the path is go1.27.5"; result.reason() != want {
+		t.Errorf("the reason is %q, want %q", result.reason(), want)
+	}
+}
+
+func TestReleaseRefusesWhatNpmServesAlready(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.published = []string{"@example/tool-linux-x64"}
+	tools := world.tools(t)
+	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if result.exit != 2 || result.reason() != "refused by Npm: @example/tool-linux-x64@0.2.41 is on npm already, so nothing is published" {
+		t.Fatalf("a version npm serves exits %d, %q", result.exit, result.reason())
+	}
+	if got := publishing(tools); len(got) > 0 {
+		t.Errorf("published %v, want nothing, not even the packages npm lacks", got)
+	}
+}
+
+func TestReleaseRefusesAVersionReleasedWhileItBuilt(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.remoteTags = append(world.remoteTags, "refs/tags/v0.2.43")
+	tools := world.tools(t)
+	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if result.exit != 2 || result.reason() != "refused by Npm: v0.2.43 is released already, and 0.2.41 is no higher" {
+		t.Fatalf("a version lower than GitHub's newest exits %d, %q", result.exit, result.reason())
+	}
+	if got := publishing(tools); len(got) > 0 {
+		t.Errorf("published %v, want nothing", got)
+	}
+}
+
+func TestReleasePageMadeAgainChangesNothing(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	first := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41", "--dry-run")
+	if first.exit != 0 {
+		t.Fatalf("the build exits %d: %v", first.exit, first.failures())
+	}
+	sums, failure := os.ReadFile(filepath.Join(world.root, "dist", "binaries", SumsFileName))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	page := Declaration{Versioning: toolDeclaration().Versioning, Page: &Page{Repository: "example/tool"}}
+	built := Built{Version: "0.2.41", Commit: headCommitID, Output: "dist/binaries"}
+
+	world.pageSums = string(sums)
+	tools := world.tools(t)
+	same := inStep(t, world.root, tools, nil, nil, func(stepContext *steward.Context) error {
+		return PublishPage(stepContext, *page.Page, page.Versioning, built.Version, built.Commit, "dist/binaries/"+SumsFileName)
+	})
+	if same.exit != 0 || len(publishing(tools)) > 0 {
+		t.Errorf("a page made with the same sums exits %d and ran %v, want 0 and nothing made", same.exit, publishing(tools))
+	}
+
+	world.pageSums = strings.Replace(string(sums), "tool-linux-amd64", "tool-linux-arm64", 1)
+	tools = world.tools(t)
+	other := inStep(t, world.root, tools, nil, nil, func(stepContext *steward.Context) error {
+		return PublishPage(stepContext, *page.Page, page.Versioning, built.Version, built.Commit, "dist/binaries/"+SumsFileName)
+	})
+	if other.exit != 1 || len(publishing(tools)) > 0 {
+		t.Errorf("a page made with other sums exits %d and ran %v, want 1 and nothing made", other.exit, publishing(tools))
+	}
+	if failures := other.failures(); len(failures) != 1 || !strings.Contains(failures[0], "is made already with other sums") {
+		t.Errorf("failures %v, want one saying the page holds other sums", failures)
+	}
+}
+
+func TestDeclarationRefusesWhatCantRelease(t *testing.T) {
+	declaration := toolDeclaration()
+	declaration.Page = nil
+	declaration.Build.Toolchain = "1.27.4"
+	world := newReleaseWorld(t, changedHead())
+	tools := world.tools(t)
+	result := world.release(t, declaration, tools, "--version", "0.2.41")
+	if result.exit != 2 {
+		t.Fatalf("a declaration that can't release exits %d, want 2", result.exit)
+	}
+	for _, want := range []string{"a toolchain is named as go env GOVERSION names it", "no page is declared"} {
+		if !strings.Contains(result.reason(), want) {
+			t.Errorf("the reason %q doesn't say %q", result.reason(), want)
+		}
+	}
+	if len(tools.commands()) > 0 {
+		t.Errorf("a declaration that can't release ran %v", tools.commands())
+	}
+}
+
+func TestReleasePublishesNothingWhenACheckCantAnswer(t *testing.T) {
+	for _, broken := range []string{"npm view", "gh api"} {
+		t.Run(broken, func(t *testing.T) {
+			world := newReleaseWorld(t, changedHead())
+			world.viewFails = broken == "npm view"
+			world.tagsFail = broken == "gh api"
+			tools := world.tools(t)
+			result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+			if result.exit != 1 || !slices.Contains(result.steps(), "Npm Failed") {
+				t.Fatalf("a check that can't answer exits %d with %v, want 1 with Npm Failed", result.exit, result.steps())
+			}
+			if got := publishing(tools); len(got) > 0 {
+				t.Errorf("published %v after a check that couldn't answer", got)
+			}
+		})
+	}
+}
