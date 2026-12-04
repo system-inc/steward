@@ -1,6 +1,7 @@
 package release
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,8 @@ var (
 
 // shippedFiles are a small workspace's files: a command reaching a package of its own module, which reaches a package
 // of a second module the workspace uses and embeds a directory of templates, beside a test and a package nothing reaches.
+// The second module replaces a module with a directory outside the workspace's modules, whose package it imports, and
+// the workspace vendors a module from outside.
 func shippedFiles() map[string]string {
 	return map[string]string{
 		"go.mod":  "module example.com/tool\n\ngo 1.27\n",
@@ -25,13 +28,21 @@ func shippedFiles() map[string]string {
 		"internal/core/core_test.go":          "package core\n",
 		"internal/core/templates/page.html":   "<p>hello</p>\n",
 		"internal/unshipped/helper.go":        "package unshipped\n",
-		"libraries/shared/go.mod":             "module example.com/shared\n\ngo 1.27\n",
-		"libraries/shared/text/text.go":       "package text\n\nfunc Greeting() string { return \"hello\" }\n",
+		"libraries/shared/go.mod":             sharedGoMod,
+		"libraries/shared/text/text.go":       "package text\n\nimport \"example.com/forked/words\"\n\nfunc Greeting() string { return words.Hello() }\n",
 		"libraries/shared/unreached/other.go": "package unreached\n",
+		"third_party/forked/go.mod":           "module example.com/forked\n\ngo 1.27\n",
+		"third_party/forked/words/words.go":   "package words\n\nfunc Hello() string { return \"hello\" }\n",
+		"third_party/forked/unreached/far.go": "package unreached\n",
+		"vendor/modules.txt":                  "# example.com/outside v1.0.0\n## explicit\nexample.com/outside\n",
+		"vendor/example.com/outside/out.go":   "package outside\n",
 		"scripts/build.sh":                    "#!/bin/sh\n",
 		".github/workflows/release.yml":       "go-version: go1.27.4\n",
 	}
 }
+
+// sharedGoMod is the workspace's second module, which replaces a module with a directory beside the workspace's.
+const sharedGoMod = "module example.com/shared\n\ngo 1.27\n\nrequire example.com/forked v1.0.0\n\nreplace example.com/forked => ../../third_party/forked\n"
 
 // shippedRepository is a repository whose HEAD is one commit after the release v0.2.1, each commit holding files and,
 // for each path in gitlinks, a submodule at that commit.
@@ -88,9 +99,16 @@ func TestShippedChangedByWhatTheCommandReaches(t *testing.T) {
 		{"go.mod", map[string]string{"go.mod": "module example.com/tool\n\ngo 1.27\n\nrequire example.com/outside v1.0.0\n"}, "go.mod"},
 		{"go.sum appearing", map[string]string{"go.sum": "example.com/outside v1.0.0 h1:abc=\n"}, "go.sum"},
 		{"go.work", map[string]string{"go.work": "go 1.27\n\nuse .\n"}, "go.work"},
+		{"the other module's go.mod", map[string]string{"libraries/shared/go.mod": sharedGoMod + "\nrequire example.com/outside v1.2.0\n"}, "libraries/shared/go.mod"},
+		{"the other module's go.sum appearing", map[string]string{"libraries/shared/go.sum": "example.com/outside v1.2.0 h1:abc=\n"}, "libraries/shared/go.sum"},
+		{"a package of a replace target the command imports", map[string]string{"third_party/forked/words/words.go": "package words\n\nfunc Hello() string { return \"hi\" }\n"}, "third_party/forked/words"},
+		{"a replace target's go.mod", map[string]string{"third_party/forked/go.mod": "module example.com/forked\n\ngo 1.27\n\nrequire example.com/outside v1.0.0\n"}, "third_party/forked/go.mod"},
+		{"a vendored file", map[string]string{"vendor/example.com/outside/out.go": "package outside\n\nfunc Out() {}\n"}, "vendor"},
+		{"a vendored file removed", map[string]string{"vendor/example.com/outside/out.go": ""}, "vendor"},
 		{"a test beside a package the command imports", map[string]string{"internal/core/core_test.go": "package core\n\n// a test changed\n"}, ""},
 		{"a test added beside the command", map[string]string{"command/tool/main_test.go": "package main\n"}, ""},
 		{"a package nothing reaches", map[string]string{"internal/unshipped/helper.go": "package unshipped\n\nfunc Help() {}\n"}, ""},
+		{"a package of a replace target nothing reaches", map[string]string{"third_party/forked/unreached/far.go": "package unreached\n\nfunc Far() {}\n"}, ""},
 		{"a package of the other module nothing reaches", map[string]string{"libraries/shared/unreached/other.go": "package unreached\n\nfunc Other() {}\n"}, ""},
 		{"a script the tool doesn't name", map[string]string{"scripts/build.sh": "#!/bin/sh\nset -eu\n"}, ""},
 		{"nothing", nil, ""},
@@ -211,6 +229,15 @@ func TestShippedChangedComparesAPathInsideASubmoduleByItsCommit(t *testing.T) {
 	}
 }
 
+func TestShippedChangedReadsAPathMissingFromBothAsTheSame(t *testing.T) {
+	// The directory that would hold the path changes, and the path is in neither commit.
+	shipped := []Shipped{{Name: "script", Paths: []string{"scripts/missing.sh"}}}
+	repository := shippedChange(map[string]string{"scripts/build.sh": "#!/bin/sh\nset -eu\n"})
+	if changes, failure := ShippedChanged(repository.git, seriesVersioning, shipped); failure != nil || len(changes.Changed) > 0 {
+		t.Errorf("a path in neither commit answers %q, %v, want nothing changed", changes.Because, failure)
+	}
+}
+
 func TestShippedChangedWithNoReleaseChangedEverything(t *testing.T) {
 	repository := shippedChange(nil)
 	repository.tags = []fakeTag{{name: "v0.2.9", commit: fakeCommitID("elsewhere")}}
@@ -240,6 +267,67 @@ func TestShippedChangedRefusesAShallowCheckout(t *testing.T) {
 	repository.shallow = true
 	if changes, failure := ShippedChanged(repository.git, seriesVersioning, []Shipped{toolShipped}); failure == nil || !strings.Contains(failure.Error(), "shallow") {
 		t.Errorf("a shallow checkout answers %+v, %v, want it refused", changes, failure)
+	}
+}
+
+func TestShippedChangedFollowsTheWorkspacesReplace(t *testing.T) {
+	// The workspace's go.work replaces the module instead of the second module's go.mod.
+	files := shippedFiles()
+	files["libraries/shared/go.mod"] = "module example.com/shared\n\ngo 1.27\n\nrequire example.com/forked v1.0.0\n"
+	files["go.work"] += "\nreplace example.com/forked v1.0.0 => ./third_party/forked\n"
+	head := maps.Clone(files)
+	head["third_party/forked/words/words.go"] = "package words\n\nfunc Hello() string { return \"hi\" }\n"
+	repository := shippedRepository(fakeTree{files: files}, fakeTree{files: head})
+	changes, failure := ShippedChanged(repository.git, seriesVersioning, []Shipped{toolShipped})
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if want := []string{"tool by third_party/forked/words"}; !slices.Equal(changes.Because, want) {
+		t.Errorf("a package the workspace's replace serves answers %q, want %q", changes.Because, want)
+	}
+}
+
+func TestShippedChangedCountsAReplaceOutsideTheTreeAsChanged(t *testing.T) {
+	// A directory outside the checkout is in neither commit, so nothing shows it the same.
+	files := shippedFiles()
+	files["libraries/shared/go.mod"] = strings.Replace(sharedGoMod, "../../third_party/forked", "../../../forked", 1)
+	repository := shippedRepository(fakeTree{files: files}, fakeTree{files: maps.Clone(files)})
+	changes, failure := ShippedChanged(repository.git, seriesVersioning, []Shipped{toolShipped})
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if want := []string{"tool by ../forked, a replace outside the tree"}; !slices.Equal(changes.Because, want) {
+		t.Errorf("a replace outside the tree answers %q, want %q", changes.Because, want)
+	}
+}
+
+func TestLocalReplacesReadsBothForms(t *testing.T) {
+	goMod := strings.Join([]string{
+		"module example.com/tool",
+		"",
+		"// replace example.com/commented => ./commented",
+		"replace example.com/single => ./single // one line",
+		"replace example.com/versioned v1.2.0 => ../versioned",
+		"replace example.com/remote => example.com/fork v1.0.0",
+		"replace (",
+		"\texample.com/inside => ./inside/",
+		"\t\"example.com/quoted\" => \"./quoted\"",
+		"\texample.com/elsewhere v0.1.0 => example.com/elsewhere v0.2.0",
+		"\texample.com/rooted => /opt/rooted",
+		"\texample.com/here => .",
+		")",
+		"require example.com/single v1.0.0",
+	}, "\n")
+	want := []localReplace{
+		{modulePath: "example.com/single", target: "./single"},
+		{modulePath: "example.com/versioned", target: "../versioned"},
+		{modulePath: "example.com/inside", target: "./inside/"},
+		{modulePath: "example.com/quoted", target: "./quoted"},
+		{modulePath: "example.com/rooted", target: "/opt/rooted"},
+		{modulePath: "example.com/here", target: "."},
+	}
+	if got := localReplaces(goMod); !slices.Equal(got, want) {
+		t.Errorf("localReplaces is %+v, want %+v", got, want)
 	}
 }
 

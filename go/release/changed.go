@@ -18,9 +18,10 @@ import (
 
 // What a release ships changed when anything it is built from changed, read from git alone at two commits, never by
 // built bytes, since a signed binary is never byte for byte the same twice. A binary is built from every package of
-// the project's own modules its command's imports reach, each read by what a build of it reads, and from the module
-// and workspace files that pin what it links from outside. An input that can't be read counts as changed, since only
-// what is shown the same is.
+// the project's own modules its command's imports reach, each read by what a build of it reads, and from the module,
+// workspace and vendor files that pin what it links from outside. The project's own modules are the root's, each the
+// workspace uses, and each directory a local `replace` serves a module from. An input that can't be read counts as
+// changed, since only what is shown the same is.
 
 // Shipped is one thing a release ships, and what it is built from.
 type Shipped struct {
@@ -56,8 +57,12 @@ func (pin Pin) read(contents string) string {
 	return pin.Read(contents)
 }
 
-// moduleFiles pin what a binary links from outside the project's own modules, and how the workspace resolves.
-var moduleFiles = []string{"go.mod", "go.sum", "go.work", "go.work.sum"}
+// rootModuleFiles pin, at the project's root, what a binary links from outside its own modules and how the workspace
+// resolves: the root module's files, the workspace's, and the vendor tree a build reads in place of the module cache.
+var rootModuleFiles = []string{"go.mod", "go.sum", "go.work", "go.work.sum", "vendor"}
+
+// memberModuleFiles pin the same in each other module's directory.
+var memberModuleFiles = []string{"go.mod", "go.sum", "vendor"}
 
 // Changes is what changed of a release's shipped things since the last release in the checkout's history.
 type Changes struct {
@@ -160,7 +165,8 @@ func ShippedChanged(git Git, versioning Versioning, shipped []Shipped) (Changes,
 }
 
 // thingDiffers names the first of thing's inputs that differs between two listings, or is empty when every one is the
-// same: its pins, the module files, its paths, then every package its commands reach at either.
+// same: its pins, the module files of every module of the project's at either, its paths, then every package its
+// commands reach at either.
 func thingDiffers(git Git, from *listing, to *listing, thing Shipped) (string, error) {
 	for _, pin := range thing.Pins {
 		before, failure := from.pinRead(git, pin)
@@ -175,11 +181,20 @@ func thingDiffers(git Git, from *listing, to *listing, thing Shipped) (string, e
 			return fmt.Sprintf("%s (%s)", pin.What, pin.File), nil
 		}
 	}
-	paths := thing.Paths
+	var fromModules, toModules ownModules
 	if len(thing.Commands) > 0 {
-		paths = slices.Concat(moduleFiles, thing.Paths)
+		var failure error
+		if fromModules, failure = from.modules(git); failure != nil {
+			return "", failure
+		}
+		if toModules, failure = to.modules(git); failure != nil {
+			return "", failure
+		}
+		if differs := moduleFilesDiffer(from, to, fromModules, toModules); differs != "" {
+			return differs, nil
+		}
 	}
-	for _, entryPath := range paths {
+	for _, entryPath := range thing.Paths {
 		if from.object(entryPath) != to.object(entryPath) {
 			return entryPath, nil
 		}
@@ -187,17 +202,17 @@ func thingDiffers(git Git, from *listing, to *listing, thing Shipped) (string, e
 	if len(thing.Commands) == 0 {
 		return "", nil
 	}
-	reached := map[string]bool{}
-	for _, side := range []*listing{from, to} {
-		directories, failure := side.importClosure(git, thing.Commands)
-		if failure != nil {
-			return "", failure
-		}
-		for _, directory := range directories {
-			reached[directory] = true
-		}
+	fromDirectories, failure := from.importClosure(git, fromModules.paths, thing.Commands)
+	if failure != nil {
+		return "", failure
 	}
-	for _, directory := range slices.Sorted(maps.Keys(reached)) {
+	toDirectories, failure := to.importClosure(git, toModules.paths, thing.Commands)
+	if failure != nil {
+		return "", failure
+	}
+	reached := slices.Concat(fromDirectories, toDirectories)
+	slices.Sort(reached)
+	for _, directory := range slices.Compact(reached) {
 		before, failure := from.builtInputs(git, directory)
 		if failure != nil {
 			return "", failure
@@ -211,6 +226,36 @@ func thingDiffers(git Git, from *listing, to *listing, thing Shipped) (string, e
 		}
 	}
 	return "", nil
+}
+
+// moduleFilesDiffer names the first module file that differs between two listings, given each one's modules, or is
+// empty when every one is the same. A replace outside the tree differs, since neither commit holds what it serves.
+// Every module's files are compared, not only those of the modules the command reaches: Go's version selection reads
+// the requirements of every module the workspace uses and of each replace target, so a require added to any of them
+// can move what the binary links.
+func moduleFilesDiffer(from *listing, to *listing, fromModules ownModules, toModules ownModules) string {
+	for _, modules := range []ownModules{fromModules, toModules} {
+		if len(modules.outside) > 0 {
+			return modules.outside[0] + ", a replace outside the tree"
+		}
+	}
+	compared := slices.Clone(rootModuleFiles)
+	directories := slices.Concat(fromModules.directories, toModules.directories)
+	slices.Sort(directories)
+	for _, directory := range slices.Compact(directories) {
+		if directory == "." {
+			continue
+		}
+		for _, name := range memberModuleFiles {
+			compared = append(compared, path.Join(directory, name))
+		}
+	}
+	for _, entryPath := range compared {
+		if from.object(entryPath) != to.object(entryPath) {
+			return entryPath
+		}
+	}
+	return ""
 }
 
 // listing is one commit's tree: every path's object, a directory's tree, a file's blob and a submodule's commit, and
@@ -242,12 +287,15 @@ func readListing(git Git, commit string) (*listing, error) {
 }
 
 // object is a path's object, or, for a path inside a submodule, the submodule's commit, which decides its content;
-// empty when the path isn't in the tree.
+// empty when the path isn't in the tree. A directory of the tree holding the path's place holds no such path.
 func (listed *listing) object(entryPath string) string {
 	for candidate := entryPath; candidate != "." && candidate != "/" && candidate != ""; candidate = path.Dir(candidate) {
 		if object, found := listed.objects[candidate]; found {
 			if candidate == entryPath {
 				return object
+			}
+			if listed.directories[candidate] {
+				return ""
 			}
 			return "inside " + candidate + " at " + object
 		}
@@ -321,41 +369,84 @@ func parseBatch(output string, objects []string) (map[string][]byte, error) {
 	return contents, nil
 }
 
-// modules maps each of the project's own modules' paths to its directory: the root's, and each the workspace uses.
-func (listed *listing) modules(git Git) (map[string]string, error) {
-	directories := []string{"."}
+// ownModules are the project's own modules as one commit's tree resolves them.
+type ownModules struct {
+	// paths maps each module path a build serves from the tree to its directory.
+	paths map[string]string
+	// directories are each module's directory, the root's first.
+	directories []string
+	// outside are the local replace targets outside the tree, each as joined to the directory that names it.
+	outside []string
+}
+
+// modules are the project's own modules: the root's, each the workspace uses, and each directory a local `replace` in
+// the workspace or in one of those modules' go.mod files serves a module from. A replace target's own replaces are
+// left out, since Go reads replaces only from the workspace and the modules it builds in.
+func (listed *listing) modules(git Git) (ownModules, error) {
+	modules := ownModules{paths: map[string]string{}, directories: []string{"."}}
+	workspaceReplaces := []localReplace{}
 	if object := listed.objects["go.work"]; object != "" {
 		contents, failure := listed.readObjects(git, []string{object})
 		if failure != nil {
-			return nil, failure
+			return ownModules{}, failure
 		}
-		directories = append(directories, WorkspaceUses(string(contents[object]))...)
+		for _, directory := range WorkspaceUses(string(contents[object])) {
+			if !slices.Contains(modules.directories, directory) {
+				modules.directories = append(modules.directories, directory)
+			}
+		}
+		workspaceReplaces = localReplaces(string(contents[object]))
 	}
-	modules := map[string]string{}
-	for _, directory := range directories {
+	moduleReplaces := map[string][]localReplace{}
+	for _, directory := range modules.directories {
 		object := listed.objects[path.Join(directory, "go.mod")]
 		if object == "" {
 			continue
 		}
 		contents, failure := listed.readObjects(git, []string{object})
 		if failure != nil {
-			return nil, failure
+			return ownModules{}, failure
 		}
 		if modulePath := ModulePath(string(contents[object])); modulePath != "" {
-			modules[modulePath] = directory
+			modules.paths[modulePath] = directory
 		}
+		moduleReplaces[directory] = localReplaces(string(contents[object]))
 	}
+	for _, directory := range slices.Clone(modules.directories) {
+		modules.serve(directory, moduleReplaces[directory])
+	}
+	// The workspace's replaces come last, so where a module's go.mod replaces the same module, the directory kept is
+	// the workspace's, the one Go reads.
+	modules.serve(".", workspaceReplaces)
 	return modules, nil
 }
 
-// importClosure is every directory of the project's own modules that starts' imports reach, starts included, reading
+// serve adds each of replaces, named in the file in directory, as a module served from its target, or as outside when
+// its target is outside the tree.
+func (modules *ownModules) serve(directory string, replaces []localReplace) {
+	for _, replace := range replaces {
+		target := strings.ReplaceAll(replace.target, `\`, "/")
+		served := path.Join(directory, target)
+		if path.IsAbs(target) || hasDriveLetter(target) {
+			served = replace.target
+		}
+		if path.IsAbs(target) || hasDriveLetter(target) || served == ".." || strings.HasPrefix(served, "../") {
+			if !slices.Contains(modules.outside, served) {
+				modules.outside = append(modules.outside, served)
+			}
+			continue
+		}
+		modules.paths[replace.modulePath] = served
+		if !slices.Contains(modules.directories, served) {
+			modules.directories = append(modules.directories, served)
+		}
+	}
+}
+
+// importClosure is every directory of modules, the project's own by path, that starts' imports reach, starts included, reading
 // every Go file but the tests whatever its build tags, so the set holds every file any target's build could link. A
 // file that doesn't parse imports nothing, and its directory is still compared.
-func (listed *listing) importClosure(git Git, starts []string) ([]string, error) {
-	modules, failure := listed.modules(git)
-	if failure != nil {
-		return nil, failure
-	}
+func (listed *listing) importClosure(git Git, modules map[string]string, starts []string) ([]string, error) {
 	seen, queue := map[string]bool{}, []string{}
 	for _, start := range starts {
 		start = path.Clean(start)
@@ -496,6 +587,61 @@ func WorkspaceUses(goWork string) []string {
 		}
 	}
 	return uses
+}
+
+// localReplace is a go.mod or go.work `replace` that serves a module from a directory.
+type localReplace struct {
+	// modulePath is the module replaced, which imports name.
+	modulePath string
+	// target is the directory as written, relative to the file's directory unless it is absolute.
+	target string
+}
+
+// localReplaces are the replaces in a go.mod or go.work whose target is a directory, in the order given. A replace whose
+// target is another module at a version is left out, since the go.sum beside it pins that.
+func localReplaces(goMod string) []localReplace {
+	replaces := []localReplace{}
+	inBlock := false
+	for line := range strings.SplitSeq(goMod, "\n") {
+		words := strings.Fields(withoutComment(line))
+		switch {
+		case inBlock && len(words) == 1 && words[0] == ")":
+			inBlock = false
+			continue
+		case !inBlock && len(words) == 2 && words[0] == "replace" && words[1] == "(":
+			inBlock = true
+			continue
+		case !inBlock && len(words) > 0 && words[0] == "replace":
+			words = words[1:]
+		case !inBlock:
+			continue
+		}
+		// What's left is `old [version] => new [version]`, and a directory takes no version.
+		arrow := slices.Index(words, "=>")
+		if arrow < 1 || arrow > 2 || len(words) != arrow+2 {
+			continue
+		}
+		if target := unquote(words[arrow+1]); isDirectoryPath(target) {
+			replaces = append(replaces, localReplace{modulePath: unquote(words[0]), target: target})
+		}
+	}
+	return replaces
+}
+
+// isDirectoryPath says whether a replace's target is a directory rather than a module, by Go's rule, which reads both
+// Unix and Windows spellings since a go.mod moves between systems.
+func isDirectoryPath(target string) bool {
+	for _, prefix := range []string{"./", `.\`, "../", `..\`, "/", `\`} {
+		if strings.HasPrefix(target, prefix) {
+			return true
+		}
+	}
+	return target == "." || target == ".." || hasDriveLetter(target)
+}
+
+// hasDriveLetter says whether target starts with a Windows drive, such as `C:`.
+func hasDriveLetter(target string) bool {
+	return len(target) >= 2 && target[1] == ':' && ('A' <= target[0] && target[0] <= 'Z' || 'a' <= target[0] && target[0] <= 'z')
 }
 
 // withoutComment is line without a `//` comment.

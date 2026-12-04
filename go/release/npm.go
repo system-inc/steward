@@ -126,9 +126,10 @@ type StagedPackage struct {
 	Tarball string
 }
 
-// PackNpm stages a package for each of built's binaries and the dispatcher in npm's output, checks every platform's
-// binary against the dispatcher's SHA256SUMS as the launcher will, then packs each with npm and records an Artifact for
-// each tarball. A file that doesn't match its sum fails the step with a Failure.
+// PackNpm stages a package for each of built's binaries and the dispatcher in npm's output, the dispatcher's
+// SHA256SUMS made from the build's (dispatcherSums), checks every platform's binary against it as the launcher will,
+// then packs each with npm and records an Artifact for each tarball. A file that doesn't match the build's sum fails
+// the step with a Failure.
 func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (Packages, error) {
 	if failure := npm.check(); failure != nil {
 		return Packages{}, failure
@@ -139,7 +140,6 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 		return Packages{}, fmt.Errorf("making %s: %w", npm.Output, unwrapPath(failure))
 	}
 	packages := Packages{Version: built.Version}
-	shipped := []string{}
 	optional := map[string]string{}
 	for _, binary := range built.Binaries {
 		name := npm.PackageName(binary.Target)
@@ -172,14 +172,19 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 		// Pinned exactly: the dispatcher and the binary are one release split across packages, so a resolver free
 		// to pick another version of the binary would pair them across releases.
 		optional[name] = built.Version
-		shipped = append(shipped, directory+"/bin/"+executable)
 		packages.Platforms = append(packages.Platforms, StagedPackage{Name: name, Directory: npm.Output + "/" + directory})
 	}
 
 	dispatcher := filepath.Join(output, npm.Name)
-	sums, failure := Sums(output, shipped)
+	sums, unlisted, failure := dispatcherSums(root, npm, build, built)
 	if failure != nil {
 		return Packages{}, failure
+	}
+	if len(unlisted) > 0 {
+		return Packages{}, failStep(stepContext, record.Failure{
+			Message: "the build's " + SumsFileName + " and its binaries don't name the same files, so the dispatcher's can't be made from it",
+			Lines:   record.FailureLines(unlisted),
+		})
 	}
 	if failure := writeFile(filepath.Join(dispatcher, SumsFileName), sums, 0o644); failure != nil {
 		return Packages{}, failure
@@ -217,13 +222,13 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 	}
 	packages.Dispatcher = StagedPackage{Name: npm.DispatcherName(), Directory: npm.Output + "/" + npm.Name}
 
-	differing, failure := CheckPackages(root, npm, packages)
+	differing, failure := CheckPackages(root, npm, build, built, packages)
 	if failure != nil {
 		return Packages{}, failure
 	}
 	if len(differing) > 0 {
 		return Packages{}, failStep(stepContext, record.Failure{
-			Message: "a platform package's binary doesn't match the dispatcher's " + SumsFileName + ", so the launcher would refuse it",
+			Message: "a platform package doesn't match the build's " + SumsFileName + ", so npm would ship other bytes than the build made and its page lists",
 			Lines:   record.FailureLines(differing),
 		})
 	}
@@ -241,21 +246,71 @@ func PackNpm(stepContext *steward.Context, npm Npm, build Build, built Built) (P
 	return packages, nil
 }
 
-// CheckPackages checks every platform package's bin/ against the dispatcher's SHA256SUMS, as the launcher does before
-// it runs anything: each file the list names matches its sum, and every file in a bin/ is named, since npm publishes
-// all of bin/ and an unnamed file would reach every install unchecked. It answers a line for each that doesn't, nil
-// when all do.
-func CheckPackages(root string, npm Npm, packages Packages) ([]string, error) {
-	output := filepath.Join(root, filepath.FromSlash(npm.Output))
-	sums, failure := os.ReadFile(filepath.Join(root, filepath.FromSlash(packages.Dispatcher.Directory), SumsFileName))
+// dispatcherSums is the dispatcher's SHA256SUMS made from the build's, the one in built's output that --expect-sums
+// checked and the page publishes: each binary's sum from it, named as the launcher finds the binary under
+// node_modules, <package's directory>/bin/<executable>. Taking the sums from the build rather than hashing the staged
+// copies holds what npm ships to what the build made, so a binary changed after its sums were written is caught. It
+// answers instead a line for each binary the build's list doesn't name and each it names that wasn't built.
+func dispatcherSums(root string, npm Npm, build Build, built Built) ([]byte, []string, error) {
+	content, failure := os.ReadFile(filepath.Join(root, filepath.FromSlash(built.Output), SumsFileName))
 	if failure != nil {
-		return nil, fmt.Errorf("reading the dispatcher's %s: %w", SumsFileName, unwrapPath(failure))
+		return nil, nil, fmt.Errorf("reading the build's %s, which the Sums step writes: %w", SumsFileName, unwrapPath(failure))
 	}
-	differing, failure := CheckSums(output, sums)
+	builtSums, failure := ParseSums(content)
+	if failure != nil {
+		return nil, nil, fmt.Errorf("reading the build's %s: %w", SumsFileName, failure)
+	}
+	unlisted := []string{}
+	shipped := []Sum{}
+	for _, binary := range built.Binaries {
+		index := slices.IndexFunc(builtSums, func(sum Sum) bool { return sum.Path == binary.Name })
+		if index < 0 {
+			unlisted = append(unlisted, binary.Name+" was built, and the build's "+SumsFileName+" doesn't name it")
+			continue
+		}
+		directory := strings.TrimPrefix(npm.PackageName(binary.Target), npm.Scope+"/")
+		shipped = append(shipped, Sum{Sha256: builtSums[index].Sha256, Path: directory + "/bin/" + build.Binary + binary.Target.executableSuffix()})
+	}
+	for _, sum := range builtSums {
+		if !slices.ContainsFunc(built.Binaries, func(binary BuiltBinary) bool { return binary.Name == sum.Path }) {
+			unlisted = append(unlisted, sum.Path+" is in the build's "+SumsFileName+", and wasn't built")
+		}
+	}
+	if len(unlisted) > 0 {
+		return nil, unlisted, nil
+	}
+	sums, failure := FormatSums(shipped)
+	return sums, nil, failure
+}
+
+// CheckPackages checks the staged packages against the build's SHA256SUMS, made into the dispatcher's form by
+// dispatcherSums: the dispatcher's SHA256SUMS is that list byte for byte, each platform package's binary matches its
+// sum there, as the launcher checks before it runs anything, and every file in a bin/ is named, since npm publishes all
+// of bin/ and an unnamed file would reach every install unchecked. It answers a line for each that doesn't, nil when
+// all do.
+func CheckPackages(root string, npm Npm, build Build, built Built, packages Packages) ([]string, error) {
+	expected, unlisted, failure := dispatcherSums(root, npm, build, built)
 	if failure != nil {
 		return nil, failure
 	}
-	listed, _ := ParseSums(sums)
+	if len(unlisted) > 0 {
+		return unlisted, nil
+	}
+	output := filepath.Join(root, filepath.FromSlash(npm.Output))
+	dispatcherList, failure := os.ReadFile(filepath.Join(root, filepath.FromSlash(packages.Dispatcher.Directory), SumsFileName))
+	if failure != nil {
+		return nil, fmt.Errorf("reading the dispatcher's %s: %w", SumsFileName, unwrapPath(failure))
+	}
+	differing := []string{}
+	for _, line := range SumsDiffer(expected, dispatcherList) {
+		differing = append(differing, "the dispatcher's "+SumsFileName+" isn't the build's: "+line)
+	}
+	copies, failure := CheckSums(output, expected)
+	if failure != nil {
+		return nil, failure
+	}
+	differing = append(differing, copies...)
+	listed, _ := ParseSums(expected)
 	for _, platform := range packages.Platforms {
 		directory := strings.TrimPrefix(platform.Directory, npm.Output+"/")
 		entries, failure := os.ReadDir(filepath.Join(output, directory, "bin"))
@@ -268,6 +323,9 @@ func CheckPackages(root string, npm Npm, packages Packages) ([]string, error) {
 				differing = append(differing, file+" ships, and the dispatcher's "+SumsFileName+" doesn't name it")
 			}
 		}
+	}
+	if len(differing) == 0 {
+		return nil, nil
 	}
 	return differing, nil
 }

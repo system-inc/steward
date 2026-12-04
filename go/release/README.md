@@ -27,22 +27,28 @@ project.Release = declaration.Verb()
 project.Inputs = append(project.Inputs, declaration.Inputs()...)
 ```
 
-`Npm`, `Page` and `Signing` are each left out by a project that doesn't publish there or doesn't sign. Each step is also an exported function taking the step's `Context`, so a project with a step of its own between them composes its own verb from the same parts.
+`Build.Output` and `Npm.Output` sit under a directory git ignores, such as `dist/`, since Version refuses a working tree that holds anything HEAD doesn't, and a release run before leaves its output there. `Npm`, `Page` and `Signing` are each left out by a project that doesn't publish there or doesn't sign. Each step is also an exported function taking the step's `Context`, so a project with a step of its own between them composes its own verb from the same parts.
 
 ## What a release does
 
 | Step | Phase | What it holds |
 |---|---|---|
-| Version | Preflight | `--version` is of the series; numbered by pull request, it is the highest merged on HEAD's first-parent history; it is higher than every release tagged, with no tag of its own |
-| Changed | Preflight | something shipped changed since the last release in HEAD's history, read from git alone; nothing changed refuses the run, so nothing is published |
-| Binaries | Build | each target built by one recipe: the pinned toolchain with `GOTOOLCHAIN=local` and `GOENV=off`, `-trimpath -buildvcs=false`, `CGO_ENABLED` as declared, the version and commit stamped by `-X` and read back from the binary the machine can run |
-| Signing | Build | the Mac binaries signed with the hardened runtime and notarized, with the identity the runner hands in |
-| Sums | Build | SHA256SUMS in `shasum -a 256` form, an `Artifact` for each binary and the list; with `--expect-sums <file>`, equal to another builder's byte for byte |
-| Packages | Package | a package per platform with npm's `os` and `cpu`, a dispatcher whose launcher checks the binary's sum before running it, each binary checked against the dispatcher's sums, and each packed |
-| Npm | Publish | every package published with provenance, the platforms first and the dispatcher last, refused when the version is taken on GitHub or npm |
+| Version | Preflight | `--version` is of the series; numbered by pull request, it is the highest merged on HEAD's first-parent history; it is higher than every release tagged, with no tag of its own; and the working tree holds nothing HEAD doesn't, ignored files aside, since go builds the working tree while the release stamps and tags HEAD |
+| Changed | Preflight | something shipped changed since the last release in HEAD's history, read from git alone; nothing changed refuses the run, so nothing is published. It compares the go.mod, go.sum and vendor tree of every module the build resolves through: the root, each go.work `use`, and each local `replace` target, whose packages it follows like the project's own. A replace that points outside the checkout counts as changed, since nothing shows it the same |
+| Binaries | Build | each target built by one recipe: the pinned toolchain with `GOTOOLCHAIN=local` and `GOENV=off`, `-trimpath -buildvcs=false`, `CGO_ENABLED` as declared, the version and commit stamped by `-X` and read back from the binary the machine can run, and go's variables that change its output and that the declaration doesn't set (`GOFLAGS`, `GOEXPERIMENT`, `GOWORK`, `GOFIPS140` and every instruction level) cleared |
+| Signing | Build | with `--expect-sums`, the binaries as built held to it before signing, since a signature carries the time it was made; the binaries' sums as built written to `UNSIGNED-SHA256SUMS`, beside the binaries' directory and out of what ships, for a second signing builder to pass to `--expect-sums`; then the Mac binaries signed with the hardened runtime and notarized, with the identity the runner hands in |
+| Sums | Build | SHA256SUMS of the binaries as they ship, signed when the release signs, in `shasum -a 256` form, an `Artifact` for each binary and the list; with `--expect-sums <file>` and no signing, equal to another builder's byte for byte |
+| Packages | Package | a package per platform with npm's `os` and `cpu`, a dispatcher whose launcher checks the binary's sum before running it, its SHA256SUMS taken from the build's, each staged binary checked against the build's sums, and each packed |
+| Npm | Publish | every package published with provenance, the platforms first and the dispatcher last, refused when the version is taken on GitHub. A package npm already serves with this run's bytes is left as it is, so a run that stopped partway finishes when run again; one served with other bytes fails the step |
 | Page | Publish | the tag and the GitHub release with SHA256SUMS, made once: run again, it finds the page it made |
 
 `--dry-run` does every step but the two that publish.
+
+A release stopped after publishing part of it is finished by running it again with the same `--version`: the packages npm already serves with the same bytes are skipped, the missing ones published, and the page made. A signed build is signed anew on each run, so its bytes differ every time; a signed release that stopped partway can't be finished this way, and is finished by releasing a new version.
+
+Run one release at a time, with none cancelled partway: `npm publish` moves npm's `latest`, so two releases overlapping can leave `latest` on the lower version. That is the runner's to hold, with a concurrency group for the release job.
+
+The launcher's checks are tested by running it with node, and those tests skip where node isn't installed.
 
 ## Before release: the plan
 

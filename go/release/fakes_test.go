@@ -32,8 +32,11 @@ type fakeRepository struct {
 	history []string
 	// subjects are HEAD's first-parent history's subjects, newest first.
 	subjects []string
-	// tags are the repository's tags.
-	tags []fakeTag
+	// tags are the repository's tags, and branches its branches' names.
+	tags     []fakeTag
+	branches []string
+	// changes are what `git status --porcelain` says of the working tree, a line each; none is a clean tree.
+	changes []string
 	// shallow says the checkout is shallow.
 	shallow bool
 	// asked are the git commands asked, each its arguments joined by spaces.
@@ -79,8 +82,17 @@ func (repository *fakeRepository) git(input string, arguments ...string) (GitRes
 		return GitResult{Output: fmt.Sprintf("%t\n", repository.shallow)}, nil
 	case said == "log --first-parent --format=%s HEAD":
 		return GitResult{Output: strings.Join(repository.subjects, "\n") + "\n"}, nil
+	case said == "status --porcelain --untracked-files=all":
+		if len(repository.changes) == 0 {
+			return GitResult{}, nil
+		}
+		return GitResult{Output: strings.Join(repository.changes, "\n") + "\n"}, nil
 	case len(arguments) == 3 && arguments[0] == "for-each-ref":
-		return GitResult{Output: repository.forEachRef(strings.TrimPrefix(arguments[1], "--format="), arguments[2])}, nil
+		listed, known := repository.forEachRef(strings.TrimPrefix(arguments[1], "--format="), arguments[2])
+		if !known {
+			return GitResult{ExitCode: 128, Lines: []string{"the fake repository doesn't answer the format " + arguments[1]}}, nil
+		}
+		return GitResult{Output: listed}, nil
 	case len(arguments) == 4 && arguments[0] == "merge-base" && arguments[1] == "--is-ancestor" && arguments[3] == "HEAD":
 		if slices.Contains(repository.history, arguments[2]) {
 			return GitResult{}, nil
@@ -98,28 +110,49 @@ func (repository *fakeRepository) git(input string, arguments ...string) (GitRes
 	return GitResult{ExitCode: 129, Lines: []string{"the fake repository doesn't answer git " + said}}, nil
 }
 
-// forEachRef lists the tags matching pattern in format, which is one of the two a release asks.
-func (repository *fakeRepository) forEachRef(format string, pattern string) string {
+// forEachRef lists the tags matching pattern in format, its atoms joined by spaces, each rendered as git renders it,
+// and says whether it knows every atom. `%(refname:short)` is the shortest name git reads unambiguously, so a tag that
+// shares its name with a branch is `tags/<name>`, as git prints it.
+func (repository *fakeRepository) forEachRef(format string, pattern string) (string, bool) {
 	lines := []string{}
 	for _, tag := range repository.tags {
 		if matched, _ := path.Match(pattern, "refs/tags/"+tag.name); !matched {
 			continue
 		}
-		switch format {
-		case releaseTagFormat:
-			if tag.annotated != "" {
-				lines = append(lines, tag.name+" "+tag.annotated+" "+tag.commit)
-			} else {
-				lines = append(lines, tag.name+" "+tag.commit+" ")
+		fields := []string{}
+		for atom := range strings.SplitSeq(format, " ") {
+			switch atom {
+			case "%(refname:short)":
+				if slices.Contains(repository.branches, tag.name) {
+					fields = append(fields, "tags/"+tag.name)
+				} else {
+					fields = append(fields, tag.name)
+				}
+			case "%(refname:lstrip=2)":
+				fields = append(fields, tag.name)
+			case "%(objectname)":
+				if tag.annotated != "" {
+					fields = append(fields, tag.annotated)
+				} else {
+					fields = append(fields, tag.commit)
+				}
+			case "%(*objectname)":
+				// A lightweight tag peels to nothing, so git prints the atom empty.
+				if tag.annotated != "" {
+					fields = append(fields, tag.commit)
+				} else {
+					fields = append(fields, "")
+				}
+			default:
+				return "", false
 			}
-		default:
-			lines = append(lines, tag.name)
 		}
+		lines = append(lines, strings.Join(fields, " "))
 	}
 	if len(lines) == 0 {
-		return ""
+		return "", true
 	}
-	return strings.Join(lines, "\n") + "\n"
+	return strings.Join(lines, "\n") + "\n", true
 }
 
 // objects are every path's object in the tree, a directory's named by what it holds.

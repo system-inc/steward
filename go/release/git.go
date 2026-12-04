@@ -110,6 +110,17 @@ func headCommit(git Git) (string, error) {
 	return commit, nil
 }
 
+// workingTreeChanges are the paths the working tree holds and HEAD doesn't, a line each as `git status --porcelain`
+// says it: changed, staged, deleted, and untracked files one by one, since go build compiles an untracked file in a
+// package's directory. Ignored files aren't said, so a build's own output left from a run before is no change.
+func workingTreeChanges(git Git) ([]string, error) {
+	output, failure := gitOutput(git, "status", "--porcelain", "--untracked-files=all")
+	if failure != nil {
+		return nil, failure
+	}
+	return saidLines(output), nil
+}
+
 // isCommit says whether text is a full commit as git names one in a SHA-1 repository: 40 lowercase hex digits.
 func isCommit(text string) bool {
 	if len(text) != 40 {

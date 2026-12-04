@@ -47,7 +47,13 @@ var npmBinaries = map[string]string{
 	"tool-windows-amd64.exe": "a windows binary\n",
 }
 
-// npmRoot is a project's root holding the build's binaries and the license.
+// npmBuildSums is the build's SHA256SUMS of npmBinaries, as the Sums step writes it beside them.
+func npmBuildSums() string {
+	return sha256Hex(npmBinaries["tool-darwin-arm64"]) + "  tool-darwin-arm64\n" +
+		sha256Hex(npmBinaries["tool-windows-amd64.exe"]) + "  tool-windows-amd64.exe\n"
+}
+
+// npmRoot is a project's root holding the build's binaries, their SHA256SUMS and the license.
 func npmRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -59,6 +65,9 @@ func npmRoot(t *testing.T) string {
 		if failure := os.WriteFile(filepath.Join(binaries, name), []byte(content), 0o755); failure != nil {
 			t.Fatal(failure)
 		}
+	}
+	if failure := os.WriteFile(filepath.Join(binaries, SumsFileName), []byte(npmBuildSums()), 0o644); failure != nil {
+		t.Fatal(failure)
 	}
 	if failure := os.WriteFile(filepath.Join(root, "LICENSE"), []byte("the license\n"), 0o644); failure != nil {
 		t.Fatal(failure)
@@ -281,7 +290,7 @@ func TestPackNpmStopsAtTheFirstPackageNpmCantPack(t *testing.T) {
 
 func TestCheckPackagesNamesWhatTheLauncherWouldRefuse(t *testing.T) {
 	root, _, packages, _ := packFixture(t)
-	if differing, failure := CheckPackages(root, npmFixture(), packages); failure != nil || differing != nil {
+	if differing, failure := CheckPackages(root, npmFixture(), Build{Binary: "tool"}, npmBuilt, packages); failure != nil || differing != nil {
 		t.Fatalf("CheckPackages of what PackNpm staged answered %v and %v, want nothing", differing, failure)
 	}
 
@@ -295,7 +304,7 @@ func TestCheckPackagesNamesWhatTheLauncherWouldRefuse(t *testing.T) {
 	if failure := os.WriteFile(binary, flipped, 0o755); failure != nil {
 		t.Fatal(failure)
 	}
-	differing, failure := CheckPackages(root, npmFixture(), packages)
+	differing, failure := CheckPackages(root, npmFixture(), Build{Binary: "tool"}, npmBuilt, packages)
 	if failure != nil {
 		t.Fatal(failure)
 	}
@@ -311,13 +320,90 @@ func TestCheckPackagesNamesWhatTheLauncherWouldRefuse(t *testing.T) {
 	if failure := os.WriteFile(filepath.Join(root, "dist", "npm", "tool-win32-x64", "bin", "helper.dll"), []byte("unlisted\n"), 0o755); failure != nil {
 		t.Fatal(failure)
 	}
-	differing, failure = CheckPackages(root, npmFixture(), packages)
+	differing, failure = CheckPackages(root, npmFixture(), Build{Binary: "tool"}, npmBuilt, packages)
 	if failure != nil {
 		t.Fatal(failure)
 	}
 	want = []string{"tool-win32-x64/bin/helper.dll ships, and the dispatcher's SHA256SUMS doesn't name it"}
 	if !slices.Equal(differing, want) {
 		t.Errorf("CheckPackages of an extra file answered %v, want %v", differing, want)
+	}
+}
+
+func TestPackNpmHoldsTheBinariesToTheBuildsSums(t *testing.T) {
+	// A binary changed after the Sums step wrote its list, by a step composed between or anything else, is not what the
+	// two builders agreed on or what the page lists, though its staged copy would agree with a list made from itself.
+	root := npmRoot(t)
+	changed := "a darwin binary, changed\n"
+	if failure := os.WriteFile(filepath.Join(root, "dist", "binaries", "tool-darwin-arm64"), []byte(changed), 0o755); failure != nil {
+		t.Fatal(failure)
+	}
+	tools := npmPackTools(t)
+	result := inStep(t, root, tools, nil, nil, func(stepContext *steward.Context) error {
+		_, failure := PackNpm(stepContext, npmFixture(), Build{Binary: "tool"}, npmBuilt)
+		return failure
+	})
+	if result.exit != 1 || !slices.Equal(result.steps(), []string{"Work Failed"}) {
+		t.Fatalf("a binary changed after its sums exits %d with %v, want 1 with Work Failed", result.exit, result.steps())
+	}
+	want := []string{"a platform package doesn't match the build's SHA256SUMS, so npm would ship other bytes than the build made and its page lists" +
+		" | tool-darwin-arm64/bin/tool is " + sha256Hex(changed) + ", and the list sums it as " + sha256Hex(npmBinaries["tool-darwin-arm64"])}
+	if failures := result.failures(); !slices.Equal(failures, want) {
+		t.Errorf("failures\n%v\nwant\n%v", failures, want)
+	}
+	if got := tools.commands(); len(got) > 0 {
+		t.Errorf("a binary changed after its sums packed %v, want nothing", got)
+	}
+}
+
+func TestPackNpmRefusesBuildSumsThatDontNameEveryBinary(t *testing.T) {
+	root := npmRoot(t)
+	onlyDarwin := sha256Hex(npmBinaries["tool-darwin-arm64"]) + "  tool-darwin-arm64\n"
+	if failure := os.WriteFile(filepath.Join(root, "dist", "binaries", SumsFileName), []byte(onlyDarwin), 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	tools := npmPackTools(t)
+	result := inStep(t, root, tools, nil, nil, func(stepContext *steward.Context) error {
+		_, failure := PackNpm(stepContext, npmFixture(), Build{Binary: "tool"}, npmBuilt)
+		return failure
+	})
+	want := []string{"the build's SHA256SUMS and its binaries don't name the same files, so the dispatcher's can't be made from it" +
+		" | tool-windows-amd64.exe was built, and the build's SHA256SUMS doesn't name it"}
+	if failures := result.failures(); result.exit != 1 || !slices.Equal(failures, want) {
+		t.Errorf("build sums missing a binary exit %d with failures\n%v\nwant 1 with\n%v", result.exit, failures, want)
+	}
+	if got := tools.commands(); len(got) > 0 {
+		t.Errorf("build sums missing a binary packed %v, want nothing", got)
+	}
+}
+
+func TestCheckPackagesHoldsTheCopiesToTheBuildsSums(t *testing.T) {
+	// A staged copy changed and the dispatcher's list made again from the copies agree with each other, so only the
+	// build's sums can say the copy isn't what was built.
+	root, _, packages, _ := packFixture(t)
+	output := filepath.Join(root, "dist", "npm")
+	changed := "a windows binary, changed\n"
+	if failure := os.WriteFile(filepath.Join(output, "tool-win32-x64", "bin", "tool.exe"), []byte(changed), 0o755); failure != nil {
+		t.Fatal(failure)
+	}
+	madeAgain, failure := Sums(output, []string{"tool-darwin-arm64/bin/tool", "tool-win32-x64/bin/tool.exe"})
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if failure := os.WriteFile(filepath.Join(output, "tool", SumsFileName), madeAgain, 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	differing, failure := CheckPackages(root, npmFixture(), Build{Binary: "tool"}, npmBuilt, packages)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	original := sha256Hex(npmBinaries["tool-windows-amd64.exe"])
+	want := []string{
+		"the dispatcher's SHA256SUMS isn't the build's: tool-win32-x64/bin/tool.exe is expected as " + original + " and was built as " + sha256Hex(changed),
+		"tool-win32-x64/bin/tool.exe is " + sha256Hex(changed) + ", and the list sums it as " + original,
+	}
+	if !slices.Equal(differing, want) {
+		t.Errorf("CheckPackages of a changed copy and a list made from it answered\n%v\nwant\n%v", differing, want)
 	}
 }
 

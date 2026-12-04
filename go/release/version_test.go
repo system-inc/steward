@@ -140,6 +140,39 @@ func TestReleasesKeepsTheSeriesTagsNewestFirst(t *testing.T) {
 	}
 }
 
+func TestReleasesCountsATagABranchSharesItsNameWith(t *testing.T) {
+	commit3, commit10 := fakeCommitID("three"), fakeCommitID("ten")
+	repository := versionRepository([]string{commit10, commit3}, []fakeTag{
+		{name: "v0.2.3", commit: commit3},
+		{name: "v0.2.10", commit: commit10, annotated: fakeObject("tag", "v0.2.10")},
+	}, nil)
+	// A branch named like the newest release, which git's short ref name would tell apart as tags/v0.2.10.
+	repository.branches = []string{"main", "v0.2.10"}
+	releases, failure := Releases(repository.git, seriesVersioning)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	want := []Released{{Tag: "v0.2.10", Number: 10, Commit: commit10}, {Tag: "v0.2.3", Number: 3, Commit: commit3}}
+	if !slices.Equal(releases, want) {
+		t.Errorf("releases\n%+v\nwant\n%+v", releases, want)
+	}
+	planned, failure := PlanVersion(repository.git, runnerVersioning, "10")
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if want := "the tag v0.2.10 exists already, so 0.2.10 is released once and not again"; planned.Higher || planned.Reason != want {
+		t.Errorf("planned %+v, want not higher because %q", planned, want)
+	}
+	// Read without the branch's tag, 7 would be higher than v0.2.3 and planned as a release.
+	planned, failure = PlanVersion(repository.git, runnerVersioning, "7")
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if want := "0.2.7 is no higher than the newest release, v0.2.10"; planned.Higher || planned.Reason != want {
+		t.Errorf("planned %+v, want not higher because %q", planned, want)
+	}
+}
+
 func TestLastReleaseRefusesAShallowCheckout(t *testing.T) {
 	commit := fakeCommitID("released")
 	repository := versionRepository([]string{commit}, []fakeTag{{name: "v0.2.1", commit: commit}}, nil)

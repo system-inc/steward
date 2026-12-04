@@ -109,8 +109,9 @@ type Released struct {
 }
 
 // releaseTagFormat is the `for-each-ref` format a release's tag is read in: the tag's name, its object and, for an
-// annotated tag, the commit it peels to.
-const releaseTagFormat = "%(refname:short) %(objectname) %(*objectname)"
+// annotated tag, the commit it peels to. The name is the ref's with refs/tags/ stripped, never `refname:short`, which
+// names a tag tags/v0.2.9 when a branch v0.2.9 exists too, and the release would then go uncounted.
+const releaseTagFormat = "%(refname:lstrip=2) %(objectname) %(*objectname)"
 
 // Releases are the series' releases tagged in the repository, newest first. A tag that isn't the series' prefix, its
 // series and a number, such as a rehearsal's with a suffix, is no release, and is left out.
@@ -267,7 +268,7 @@ func planNumber(git Git, versioning Versioning, number uint64) (Planned, error) 
 	if len(releases) > 0 {
 		planned.Highest = releases[0]
 	}
-	tagged, failure := gitOutput(git, "for-each-ref", "--format=%(refname:short)", "refs/tags/"+versioning.Tag(planned.Version))
+	tagged, failure := gitOutput(git, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags/"+versioning.Tag(planned.Version))
 	if failure != nil {
 		return Planned{}, failure
 	}

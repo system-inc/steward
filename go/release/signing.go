@@ -15,7 +15,9 @@ import (
 // Gatekeeper blocks an unsigned binary a Mac downloaded, and an npm tarball counts, while one built on the Mac itself
 // runs: so an unsigned release works on the machine that built it and fails on every one that installs it. Signing
 // and notarizing are a step a project turns on, on a Mac holding its identity, after the build and before the sums,
-// since codesign rewrites the binary and a sum taken before it would refuse every signed one.
+// since codesign rewrites the binary and a sum taken before it would refuse every signed one. The step first holds
+// the binaries as built to --expect-sums, since codesign's secure timestamp makes every signing's bytes its own, so
+// two builders agree on what they built and the release ships it signed.
 
 // Signing is who signs a release's Mac binaries, and how the notary service is reached.
 type Signing struct {

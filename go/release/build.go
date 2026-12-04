@@ -95,9 +95,12 @@ type Build struct {
 }
 
 // clearedVariables are go's variables that change what it builds without a flag saying so, which a build never takes
-// from the machine: a box's -mod=vendor in GOFLAGS, a tuned instruction level, an experiment. A target or the build
-// sets one on purpose.
-var clearedVariables = []string{"GOFLAGS", "GOAMD64", "GOARM", "GOARM64", "GO386", "GOEXPERIMENT", "GOWORK"}
+// from the machine: a box's -mod=vendor in GOFLAGS, a tuned instruction level of any architecture, an experiment, the
+// FIPS 140 module GOFIPS140 selects. A target or the build sets one on purpose.
+var clearedVariables = []string{
+	"GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOFIPS140",
+	"GO386", "GOAMD64", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM",
+}
 
 // check refuses a Build that can't build.
 func (build Build) check() error {

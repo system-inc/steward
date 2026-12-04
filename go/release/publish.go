@@ -2,7 +2,10 @@ package release
 
 import (
 	"bytes"
+	"crypto/sha512"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,33 +85,59 @@ func RefuseTaken(stepContext *steward.Context, repository string, versioning Ver
 
 // PublishNpm publishes each staged package's tarball to npm, platforms first and the dispatcher last, with
 // provenance, which signs each with the runner's identity, and records an Artifact for each with where it went. It
-// refuses before publishing anything when the version is taken on GitHub (RefuseTaken) or any package already has it
-// on npm, since npm refuses a version twice and a half-published release has no way back.
+// refuses before publishing anything when the version is taken on GitHub (RefuseTaken). npm refuses a version twice,
+// so a run that published some packages and then stopped is finished by running it again: a package npm serves at the
+// version with this run's tarball, byte for byte by npm's integrity, is said and left as it is, only the packages npm
+// lacks publish, and the Page step after goes on to make the page. A package npm serves with other bytes fails the
+// step before anything is published, since what installs isn't what this run built.
 func PublishNpm(stepContext *steward.Context, repository string, versioning Versioning, packages Packages) error {
 	if failure := RefuseTaken(stepContext, repository, versioning, packages.Version); failure != nil {
 		return failure
 	}
+	// Every package is read before any publishes, so a package served with other bytes stops the run with nothing
+	// more published.
+	servedAlready := map[string]bool{}
 	for _, staged := range packages.all() {
 		if staged.Tarball == "" {
 			return fmt.Errorf("release: %s was never packed, so there is nothing of it to publish", staged.Name)
 		}
-		published, failure := onNpm(stepContext, staged.Name, packages.Version)
+		served, failure := onNpm(stepContext, staged.Name, packages.Version)
 		if failure != nil {
 			return failure
 		}
-		if published {
-			return steward.Refuse(staged.Name + "@" + packages.Version + " is on npm already, so nothing is published")
+		if served == "" {
+			continue
 		}
+		packed, failure := integrityFile(filepath.Join(stepContext.WorkingDirectory, filepath.FromSlash(staged.Tarball)))
+		if failure != nil {
+			return failure
+		}
+		if served != packed {
+			return failStep(stepContext, record.Failure{
+				Where: new(staged.Name),
+				Message: staged.Name + "@" + packages.Version + " is on npm already with other bytes than this run packed, so nothing is published. " +
+					"A signed build is signed anew on each run, so a signed release that stopped partway is finished by releasing a new version",
+				Lines: []string{"npm serves " + served, "this run packed " + packed},
+			})
+		}
+		servedAlready[staged.Name] = true
 	}
 	for _, staged := range packages.all() {
+		where := "https://www.npmjs.com/package/" + staged.Name + "/v/" + packages.Version
+		if servedAlready[staged.Name] {
+			_, _ = fmt.Fprintf(stepContext.StandardOutput, "%s@%s is on npm already with these bytes, so it isn't published again\n", staged.Name, packages.Version)
+			if failure := recordFile(stepContext, staged.Tarball, &where); failure != nil {
+				return failure
+			}
+			continue
+		}
 		result, failure := stepContext.RunTool(steward.Tool{Name: "npm", Arguments: []string{"publish", "./" + staged.Tarball, "--access", "public", "--provenance"}})
 		if failure != nil {
 			return failure
 		}
 		if result.Failed() {
-			return failStep(stepContext, record.Failure{Where: new(staged.Name), Message: "npm couldn't publish " + staged.Name + "@" + packages.Version, Lines: result.Lines()})
+			return failStep(stepContext, record.Failure{Where: new(staged.Name), Message: "npm couldn't publish " + staged.Name + "@" + packages.Version + "; running the release again publishes what is missing", Lines: result.Lines()})
 		}
-		where := "https://www.npmjs.com/package/" + staged.Name + "/v/" + packages.Version
 		if failure := recordFile(stepContext, staged.Tarball, &where); failure != nil {
 			return failure
 		}
@@ -116,21 +145,45 @@ func PublishNpm(stepContext *steward.Context, repository string, versioning Vers
 	return nil
 }
 
-// onNpm says whether npm serves name at version. npm answers a version it lacks with nothing, and a package it lacks
-// with E404; anything else it can't answer fails the step, since a version it can't read may be there.
-func onNpm(stepContext *steward.Context, name string, version string) (bool, error) {
+// onNpm says what npm serves of name at version: the tarball's integrity in npm's sha512-<base64> spelling, empty when
+// npm doesn't serve it. npm answers a version it lacks with nothing, and a package it lacks with E404; anything else it
+// can't answer, or an integrity this release can't compare, fails the step, since a version it can't read may be there.
+func onNpm(stepContext *steward.Context, name string, version string) (string, error) {
 	var answer bytes.Buffer
-	result, failure := stepContext.RunTool(steward.Tool{Name: "npm", Arguments: []string{"view", name + "@" + version, "version"}, StandardOutput: &answer})
+	result, failure := stepContext.RunTool(steward.Tool{Name: "npm", Arguments: []string{"view", name + "@" + version, "dist.integrity"}, StandardOutput: &answer})
 	if failure != nil {
-		return false, failure
+		return "", failure
 	}
-	if !result.Failed() {
-		return strings.TrimSpace(answer.String()) != "", nil
+	if result.Failed() {
+		if bytes.Contains(result.Output, []byte("E404")) {
+			return "", nil
+		}
+		return "", failStep(stepContext, record.Failure{Where: new(name), Message: "npm couldn't say whether " + name + "@" + version + " is published", Lines: result.Lines()})
 	}
-	if bytes.Contains(result.Output, []byte("E404")) {
-		return false, nil
+	served := strings.TrimSpace(answer.String())
+	if served != "" && !integrityPattern.MatchString(served) {
+		return "", failStep(stepContext, record.Failure{Where: new(name), Message: "npm serves " + name + "@" + version + " with an integrity that isn't one sha512, so whether it is this run's can't be said", Lines: []string{served}})
 	}
-	return false, failStep(stepContext, record.Failure{Where: new(name), Message: "npm couldn't say whether " + name + "@" + version + " is published", Lines: result.Lines()})
+	return served, nil
+}
+
+// integrityPattern is one integrity in the spelling npm's registry gives a tarball: sha512- and the digest's 64 bytes in
+// standard base64.
+var integrityPattern = regexp.MustCompile(`^sha512-[A-Za-z0-9+/]{86}==$`)
+
+// integrityFile is a file's integrity as npm spells a tarball's, sha512- and the digest in standard base64, so a
+// tarball packed here compares with the one npm serves.
+func integrityFile(path string) (string, error) {
+	file, failure := os.Open(path)
+	if failure != nil {
+		return "", fmt.Errorf("opening %s for its integrity: %w", filepath.Base(path), unwrapPath(failure))
+	}
+	defer file.Close() // Ignored: the file was only read, so a failed close loses nothing.
+	hash := sha512.New()
+	if _, failure := io.Copy(hash, file); failure != nil {
+		return "", fmt.Errorf("reading %s for its integrity: %w", filepath.Base(path), unwrapPath(failure))
+	}
+	return "sha512-" + base64.StdEncoding.EncodeToString(hash.Sum(nil)), nil
 }
 
 // PublishPage makes version's tag on commit and its GitHub release with sums attached, the SHA256SUMS at a path

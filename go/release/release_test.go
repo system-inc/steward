@@ -1,6 +1,8 @@
 package release
 
 import (
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,9 +81,14 @@ func toolDeclaration() Declaration {
 type releaseWorld struct {
 	repository *fakeRepository
 	root       string
-	// remoteTags are the tags GitHub lists; published are the npm packages it serves at the version.
+	// remoteTags are the tags GitHub lists.
 	remoteTags []string
-	published  []string
+	// served are the packages npm serves at the version, each its integrity, which npm publish adds to and refuses a
+	// package already in, as npm does. publishFails names a package whose publish fails, and createFails makes gh fail
+	// to make the page, each as a run stopped partway would.
+	served       map[string]string
+	publishFails string
+	createFails  bool
 	// pageSums, when set, is a page already made, with these sums.
 	pageSums string
 	// viewFails makes npm view fail for a reason other than a missing package, and tagsFail makes gh fail to list the tags.
@@ -154,15 +161,33 @@ func (world *releaseWorld) tools(t *testing.T) *fakeTools {
 				t.Errorf("the fake npm couldn't write its tarball: %v", failure)
 			}
 			return fakeAnswer{output: fmt.Sprintf(`[{"filename": %q}]`, tarball)}
-		case program == "npm" && arguments[0] == "view":
+		case program == "npm" && len(arguments) == 3 && arguments[0] == "view" && arguments[2] == "dist.integrity":
 			if world.viewFails {
 				return fakeAnswer{exit: 1, said: "npm ERR! code ETIMEDOUT"}
 			}
-			if slices.Contains(world.published, strings.TrimSuffix(arguments[1], "@0.2.41")) {
-				return fakeAnswer{output: "0.2.41\n"}
+			name, isVersion := strings.CutSuffix(arguments[1], "@0.2.41")
+			if integrity, served := world.served[name]; isVersion && served {
+				return fakeAnswer{output: integrity + "\n"}
 			}
 			return fakeAnswer{}
 		case program == "npm" && arguments[0] == "publish":
+			// The fake tarball is the package's manifest, so its name reads from it.
+			tarball, failure := os.ReadFile(filepath.Join(command.Directory, arguments[1]))
+			if failure != nil {
+				return fakeAnswer{exit: 1, said: "npm ERR! no tarball"}
+			}
+			var named struct{ Name string }
+			_ = json.Unmarshal(tarball, &named)
+			if _, served := world.served[named.Name]; served {
+				return fakeAnswer{exit: 1, said: "npm ERR! code E403 cannot publish over the previously published versions"}
+			}
+			if named.Name == world.publishFails {
+				return fakeAnswer{exit: 1, said: "npm ERR! code ETIMEDOUT"}
+			}
+			if world.served == nil {
+				world.served = map[string]string{}
+			}
+			world.served[named.Name] = sha512Integrity(tarball)
 			return fakeAnswer{}
 		case program == "gh" && arguments[0] == "api":
 			if world.tagsFail {
@@ -180,11 +205,20 @@ func (world *releaseWorld) tools(t *testing.T) *fakeTools {
 			}
 			return fakeAnswer{}
 		case program == "gh" && arguments[0] == "release" && arguments[1] == "create":
+			if world.createFails {
+				return fakeAnswer{exit: 1, said: "HTTP 502"}
+			}
 			return fakeAnswer{}
 		}
 		t.Errorf("the release ran something the world doesn't answer: %s %s", program, said)
 		return fakeAnswer{exit: 127}
 	}}
+}
+
+// sha512Integrity is content's integrity as npm's registry spells a tarball's.
+func sha512Integrity(content []byte) string {
+	digest := sha512.Sum512(content)
+	return "sha512-" + base64.StdEncoding.EncodeToString(digest[:])
 }
 
 // release runs the declaration's release verb in the world with arguments after release.
@@ -406,16 +440,90 @@ func TestReleaseRefusesAnotherToolchain(t *testing.T) {
 	}
 }
 
-func TestReleaseRefusesWhatNpmServesAlready(t *testing.T) {
+// npmPublishing are the commands that publish to npm, in order.
+func npmPublishing(tools *fakeTools) []string {
+	return slices.DeleteFunc(publishing(tools), func(command string) bool { return !strings.HasPrefix(command, "npm publish") })
+}
+
+func TestReleaseStoppedBeforeThePageFinishesWhenRunAgain(t *testing.T) {
 	world := newReleaseWorld(t, changedHead())
-	world.published = []string{"@example/tool-linux-x64"}
+	world.createFails = true
+	stopped := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41")
+	if stopped.exit != 1 || !slices.Contains(stopped.steps(), "Page Failed") || len(world.served) != 3 {
+		t.Fatalf("a release whose page fails exits %d with %v and npm serving %v, want 1 with Page Failed and all three on npm", stopped.exit, stopped.steps(), world.served)
+	}
+
+	world.createFails = false
+	tools := world.tools(t)
+	again := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if again.exit != 0 {
+		t.Fatalf("the release run again exits %d, want 0: %v %v", again.exit, again.steps(), again.failures())
+	}
+	if got := npmPublishing(tools); len(got) > 0 {
+		t.Errorf("run again, the release published %v, want nothing, since npm serves every package", got)
+	}
+	wantPage := []string{"gh release create v0.2.41 ./dist/binaries/SHA256SUMS --repo example/tool --target " + headCommitID + " --title 0.2.41 --latest --notes-file ./notes.md"}
+	if got := publishing(tools); !slices.Equal(got, wantPage) {
+		t.Errorf("run again, the release made\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantPage, "\n"))
+	}
+	for _, name := range []string{"@example/tool-darwin-arm64", "@example/tool-linux-x64", "@example/tool"} {
+		if said := name + "@0.2.41 is on npm already with these bytes, so it isn't published again"; !strings.Contains(again.output, said) {
+			t.Errorf("run again, the release didn't say %q", said)
+		}
+	}
+	if !slices.Contains(again.artifacts(), "Npm example-tool-0.2.41.tgz https://www.npmjs.com/package/@example/tool/v/0.2.41") {
+		t.Errorf("run again, the release's artifacts %v don't say where the dispatcher is", again.artifacts())
+	}
+}
+
+func TestReleaseStoppedBeforeTheDispatcherPublishesOnlyItWhenRunAgain(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	world.publishFails = "@example/tool"
+	stopped := world.release(t, toolDeclaration(), world.tools(t), "--version", "0.2.41")
+	if stopped.exit != 1 || !slices.Contains(stopped.steps(), "Npm Failed") || len(world.served) != 2 {
+		t.Fatalf("a release whose dispatcher fails to publish exits %d with %v and npm serving %v, want 1 with Npm Failed and the two platforms on npm", stopped.exit, stopped.steps(), world.served)
+	}
+
+	world.publishFails = ""
+	tools := world.tools(t)
+	again := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
+	if again.exit != 0 {
+		t.Fatalf("the release run again exits %d, want 0: %v %v", again.exit, again.steps(), again.failures())
+	}
+	want := []string{
+		"npm publish ./dist/npm/example-tool-0.2.41.tgz --access public --provenance",
+		"gh release create v0.2.41 ./dist/binaries/SHA256SUMS --repo example/tool --target " + headCommitID + " --title 0.2.41 --latest --notes-file ./notes.md",
+	}
+	if got := publishing(tools); !slices.Equal(got, want) {
+		t.Errorf("run again, the release published\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestReleaseFailsWhatNpmServesWithOtherBytes(t *testing.T) {
+	world := newReleaseWorld(t, changedHead())
+	other := sha512Integrity([]byte("another build's tarball"))
+	world.served = map[string]string{"@example/tool-linux-x64": other}
 	tools := world.tools(t)
 	result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
-	if result.exit != 2 || result.reason() != "refused by Npm: @example/tool-linux-x64@0.2.41 is on npm already, so nothing is published" {
-		t.Fatalf("a version npm serves exits %d, %q", result.exit, result.reason())
+	if result.exit != 1 || !slices.Contains(result.steps(), "Npm Failed") || !slices.Contains(result.steps(), "Page Skipped") {
+		t.Fatalf("a package npm serves with other bytes exits %d with %v, want 1 with Npm Failed and Page Skipped", result.exit, result.steps())
 	}
+	tarball, failure := os.ReadFile(filepath.Join(world.root, "dist", "npm", "example-tool-linux-x64-0.2.41.tgz"))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	failures := result.failures()
+	if len(failures) != 1 {
+		t.Fatalf("failures %v, want one", failures)
+	}
+	for _, want := range []string{"@example/tool-linux-x64@0.2.41 is on npm already with other bytes", "signed anew on each run", "npm serves " + other, "this run packed " + sha512Integrity(tarball)} {
+		if !strings.Contains(failures[0], want) {
+			t.Errorf("the failure %q doesn't say %q", failures[0], want)
+		}
+	}
+	// Every package is read before any publishes, so the darwin package npm lacks isn't published either.
 	if got := publishing(tools); len(got) > 0 {
-		t.Errorf("published %v, want nothing, not even the packages npm lacks", got)
+		t.Errorf("published %v, want nothing", got)
 	}
 }
 
@@ -429,6 +537,35 @@ func TestReleaseRefusesAVersionReleasedWhileItBuilt(t *testing.T) {
 	}
 	if got := publishing(tools); len(got) > 0 {
 		t.Errorf("published %v, want nothing", got)
+	}
+}
+
+func TestRefuseTakenComparesVersionsByNumber(t *testing.T) {
+	// 0.2.10 and 0.2.9 order one way as numbers and the other as text, so only a comparison of numbers gets both right.
+	for _, ordering := range []struct {
+		tagged  string
+		version string
+		refused string
+	}{
+		{"refs/tags/v0.2.10", "0.2.9", "v0.2.10 is released already, and 0.2.9 is no higher"},
+		{"refs/tags/v0.2.9", "0.2.10", ""},
+	} {
+		tools := &fakeTools{answer: func(command steward.ToolCommand, _ string) fakeAnswer {
+			if strings.TrimPrefix(command.Path, "/fake/bin/") != "gh" || command.Arguments[0] != "api" {
+				t.Errorf("RefuseTaken ran %s %s, want only gh api", command.Path, strings.Join(command.Arguments, " "))
+				return fakeAnswer{exit: 127}
+			}
+			return fakeAnswer{output: ordering.tagged + "\n"}
+		}}
+		result := inStep(t, t.TempDir(), tools, nil, nil, func(stepContext *steward.Context) error {
+			return RefuseTaken(stepContext, "example/tool", Versioning{Series: "0.2", Numbered: NumberedByPullRequest}, ordering.version)
+		})
+		switch {
+		case ordering.refused != "" && (result.exit != 2 || result.reason() != "refused by Work: "+ordering.refused):
+			t.Errorf("%s against %s exits %d, %q, want 2, refused: %s", ordering.version, ordering.tagged, result.exit, result.reason(), ordering.refused)
+		case ordering.refused == "" && result.exit != 0:
+			t.Errorf("%s against %s exits %d, %q, want 0", ordering.version, ordering.tagged, result.exit, result.reason())
+		}
 	}
 }
 
@@ -488,11 +625,15 @@ func TestDeclarationRefusesWhatCantRelease(t *testing.T) {
 }
 
 func TestReleasePublishesNothingWhenACheckCantAnswer(t *testing.T) {
-	for _, broken := range []string{"npm view", "gh api"} {
+	for _, broken := range []string{"npm view", "gh api", "npm integrity"} {
 		t.Run(broken, func(t *testing.T) {
 			world := newReleaseWorld(t, changedHead())
 			world.viewFails = broken == "npm view"
 			world.tagsFail = broken == "gh api"
+			if broken == "npm integrity" {
+				// An integrity that isn't one sha512 can't be compared, so it can't say the package is this run's.
+				world.served = map[string]string{"@example/tool": "sha1-" + strings.Repeat("A", 27) + "="}
+			}
 			tools := world.tools(t)
 			result := world.release(t, toolDeclaration(), tools, "--version", "0.2.41")
 			if result.exit != 1 || !slices.Contains(result.steps(), "Npm Failed") {
